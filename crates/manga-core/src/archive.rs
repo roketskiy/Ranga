@@ -1,0 +1,381 @@
+//! Import and export helpers for directories, single images, `.zip`, and `.cbz` archives.
+
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use zip::CompressionMethod;
+use zip::ZipArchive;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use crate::CoreError;
+use crate::PageDocument;
+use crate::PageStage;
+
+/// Supported input and output container formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Folder,
+    Zip,
+    Cbz,
+}
+
+impl ArchiveFormat {
+    /// Infers export format from a destination path extension.
+    #[must_use]
+    pub fn from_output_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("cbz") => Self::Cbz,
+            Some("zip") => Self::Zip,
+            _ => Self::Folder,
+        }
+    }
+}
+
+/// Checks whether a filename extension corresponds to a supported raster image.
+#[must_use]
+pub fn is_supported_image(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif")
+    )
+}
+
+/// Compares strings using natural numeric order so `page2.png` precedes `page10.png`.
+#[must_use]
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let bytes_a = a.as_bytes();
+    let bytes_b = b.as_bytes();
+    let mut ia = 0;
+    let mut ib = 0;
+
+    while ia < bytes_a.len() && ib < bytes_b.len() {
+        let ca = bytes_a[ia];
+        let cb = bytes_b[ib];
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let start_a = ia;
+            let start_b = ib;
+            while ia < bytes_a.len() && bytes_a[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            while ib < bytes_b.len() && bytes_b[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let num_a = &bytes_a[start_a..ia];
+            let num_b = &bytes_b[start_b..ib];
+            let trimmed_a = trim_leading_zeros(num_a);
+            let trimmed_b = trim_leading_zeros(num_b);
+            let ord = trimmed_a.len().cmp(&trimmed_b.len()).then_with(|| trimmed_a.cmp(trimmed_b));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            let len_ord = num_a.len().cmp(&num_b.len());
+            if len_ord != Ordering::Equal {
+                return len_ord;
+            }
+            continue;
+        }
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        ia += 1;
+        ib += 1;
+    }
+
+    bytes_a.len().cmp(&bytes_b.len())
+}
+
+fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < digits.len() && digits[i] == b'0' {
+        i += 1;
+    }
+    &digits[i..]
+}
+
+/// Imports manga pages from a single image, folder, `.zip`, or `.cbz` into `work_source_dir`.
+pub fn import_source(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+    if !input.exists() {
+        return Err(CoreError::EmptyInput(input.to_path_buf()));
+    }
+    if input.is_file() {
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("zip" | "cbz") => {}
+            _ if is_supported_image(input) => {}
+            other => {
+                return Err(CoreError::UnsupportedFormat(
+                    other.unwrap_or("unknown").to_string(),
+                ));
+            }
+        }
+    }
+
+    if work_source_dir.exists() {
+        std::fs::remove_dir_all(work_source_dir).map_err(|source| CoreError::Io {
+            path: work_source_dir.to_path_buf(),
+            source,
+        })?;
+    }
+    std::fs::create_dir_all(work_source_dir).map_err(|source| CoreError::Io {
+        path: work_source_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut pages = if input.is_dir() {
+        import_directory(input, work_source_dir)?
+    } else {
+        let ext = input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("zip" | "cbz") => import_zip(input, work_source_dir)?,
+            _ => import_single_image(input, work_source_dir)?,
+        }
+    };
+
+    if pages.is_empty() {
+        return Err(CoreError::EmptyInput(input.to_path_buf()));
+    }
+
+    pages.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    for (idx, page) in pages.iter_mut().enumerate() {
+        page.index = idx;
+    }
+    Ok(pages)
+}
+
+fn import_single_image(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+    let name = input
+        .file_name()
+        .map_or_else(|| "page_0001.png".to_string(), |n| n.to_string_lossy().into_owned());
+    let dest = work_source_dir.join(&name);
+    std::fs::copy(input, &dest).map_err(|source| CoreError::Io {
+        path: dest.clone(),
+        source,
+    })?;
+    let (width, height) = image::image_dimensions(&dest).map_err(|source| CoreError::Image {
+        path: dest.clone(),
+        source,
+    })?;
+    Ok(vec![PageDocument {
+        index: 0,
+        name,
+        width,
+        height,
+        stage: PageStage::Pending,
+        source_image_path: dest,
+        ..PageDocument::default()
+    }])
+}
+
+fn import_directory(root: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+    let mut files = Vec::new();
+    collect_images_recursive(root, root, &mut files)?;
+    let mut pages = Vec::with_capacity(files.len());
+    for (idx, (rel_name, full_path)) in files.into_iter().enumerate() {
+        let dest = work_source_dir.join(format!("{idx:04}_{}", sanitize_flat_name(&rel_name)));
+        std::fs::copy(&full_path, &dest).map_err(|source| CoreError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        let (width, height) = image::image_dimensions(&dest).map_err(|source| CoreError::Image {
+            path: dest.clone(),
+            source,
+        })?;
+        pages.push(PageDocument {
+            index: idx,
+            name: rel_name,
+            width,
+            height,
+            stage: PageStage::Pending,
+            source_image_path: dest,
+            ..PageDocument::default()
+        });
+    }
+    Ok(pages)
+}
+
+fn collect_images_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), CoreError> {
+    let entries = std::fs::read_dir(dir).map_err(|source| CoreError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| CoreError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_images_recursive(root, &path, out)?;
+        } else if path.is_file() && is_supported_image(&path) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn import_zip(archive_path: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+    let file = File::open(archive_path).map_err(|source| CoreError::Io {
+        path: archive_path.to_path_buf(),
+        source,
+    })?;
+    let mut archive = ZipArchive::new(BufReader::new(file))?;
+    let mut pages = Vec::new();
+    let mut buffer = Vec::new();
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let raw_name = entry.name()?.replace('\\', "/");
+        if raw_name.starts_with("__MACOSX/") {
+            continue;
+        }
+        let entry_path = Path::new(&raw_name);
+        if !is_supported_image(entry_path) {
+            continue;
+        }
+        buffer.clear();
+        entry.read_to_end(&mut buffer).map_err(|source| CoreError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+        let dest = work_source_dir.join(format!("{i:04}_{}", sanitize_flat_name(&raw_name)));
+        std::fs::write(&dest, &buffer).map_err(|source| CoreError::Io {
+            path: dest.clone(),
+            source,
+        })?;
+        let (width, height) = image::image_dimensions(&dest).map_err(|source| CoreError::Image {
+            path: dest.clone(),
+            source,
+        })?;
+        pages.push(PageDocument {
+            index: pages.len(),
+            name: raw_name,
+            width,
+            height,
+            stage: PageStage::Pending,
+            source_image_path: dest,
+            ..PageDocument::default()
+        });
+    }
+    Ok(pages)
+}
+
+fn sanitize_flat_name(rel_name: &str) -> String {
+    rel_name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+/// Exports translated (or best-available) pages to a folder, `.zip`, or `.cbz`.
+pub fn export_pages(
+    pages: &[PageDocument],
+    output_path: &Path,
+    format: ArchiveFormat,
+) -> Result<usize, CoreError> {
+    match format {
+        ArchiveFormat::Folder => export_folder(pages, output_path),
+        ArchiveFormat::Zip | ArchiveFormat::Cbz => export_zip(pages, output_path),
+    }
+}
+
+fn best_page_artifact(page: &PageDocument) -> &Path {
+    page.rendered_image_path
+        .as_deref()
+        .or(page.inpainted_image_path.as_deref())
+        .unwrap_or(&page.source_image_path)
+}
+
+fn export_entry_name(index: usize, page: &PageDocument, src_file: &Path) -> String {
+    let ext = src_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    let stem = Path::new(&page.name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("page");
+    format!("{:04}_{}.{}", index + 1, sanitize_flat_name(stem), ext)
+}
+
+fn export_folder(pages: &[PageDocument], output_dir: &Path) -> Result<usize, CoreError> {
+    std::fs::create_dir_all(output_dir).map_err(|source| CoreError::Io {
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+    let mut count = 0;
+    for (idx, page) in pages.iter().enumerate() {
+        let src = best_page_artifact(page);
+        let dest = output_dir.join(export_entry_name(idx, page, src));
+        std::fs::copy(src, &dest).map_err(|source| CoreError::Io { path: dest, source })?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn export_zip(pages: &[PageDocument], output_file: &Path) -> Result<usize, CoreError> {
+    if let Some(parent) = output_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let file = File::create(output_file).map_err(|source| CoreError::Io {
+        path: output_file.to_path_buf(),
+        source,
+    })?;
+    let mut writer = ZipWriter::new(BufWriter::new(file));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut count = 0;
+    for (idx, page) in pages.iter().enumerate() {
+        let src = best_page_artifact(page);
+        let entry_name = export_entry_name(idx, page, src);
+        let bytes = std::fs::read(src).map_err(|source| CoreError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        writer.start_file(entry_name, options)?;
+        writer.write_all(&bytes).map_err(|source| CoreError::Io {
+            path: output_file.to_path_buf(),
+            source,
+        })?;
+        count += 1;
+    }
+    writer.finish()?;
+    Ok(count)
+}

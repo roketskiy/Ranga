@@ -1,0 +1,18 @@
+[package]
+name = "manga-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+image = { workspace = true }
+manga-core = { workspace = true }
+manga-pipeline = { workspace = true }
+manga-translate = { workspace = true }
+manga-typeset = { workspace = true }
+manga-vision = { workspace = true }
+serde_json = { workspace = true }

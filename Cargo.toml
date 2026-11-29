@@ -1,0 +1,82 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/manga-core",
+    "crates/manga-vision",
+    "crates/manga-translate",
+    "crates/manga-typeset",
+    "crates/manga-pipeline",
+    "crates/manga-cli",
+    "crates/manga-ui",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+manga-core = { path = "crates/manga-core" }
+manga-vision = { path = "crates/manga-vision" }
+manga-translate = { path = "crates/manga-translate" }
+manga-typeset = { path = "crates/manga-typeset" }
+manga-pipeline = { path = "crates/manga-pipeline" }
+
+# Pin anomalyco/rune to verified dev revision 867997266a7330d1677a94900024c82fb67984ec.
+rune = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec", features = ["native-file-dialog", "segmenter-dictionaries", "tooling"] }
+
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "cuda", "directml"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+skrifa = "0.44"
+swash = "0.2.10"
+thiserror = "2"
+ureq = { version = "3", features = ["json"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+
+# Fast debug iteration profile (referenced from F:\work\Opencode-Desktop\fintwind-main\Cargo.toml).
+[profile.dev]
+opt-level = 0
+debug = 0
+strip = "symbols"
+overflow-checks = false
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+strip = "debuginfo"
+
+[profile.test]
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+let_underscore_must_use = "deny"
+expect_used = "warn"
+unwrap_used = "warn"

@@ -1,0 +1,8 @@
+# Use rust-lld and omit PDB debug info on Windows for fast debug link iteration
+# (referenced from F:\work\Opencode-Desktop\fintwind-main\.cargo\config.toml).
+[target.'cfg(target_os = "windows")']
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=/DEBUG:NONE"]
+
+[build]
+jobs = 4

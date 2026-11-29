@@ -1,0 +1,15 @@
+[package]
+name = "manga-typeset"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { workspace = true }
+manga-core = { workspace = true }
+skrifa = { workspace = true }
+swash = { workspace = true }
+thiserror = { workspace = true }

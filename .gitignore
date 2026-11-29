@@ -1,0 +1,11 @@
+/target/
+/models/
+/artifacts/
+decisions.tsv
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.cbz
+*.zip
+!assets/**

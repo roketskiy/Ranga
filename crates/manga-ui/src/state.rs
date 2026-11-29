@@ -1,0 +1,746 @@
+//! State model, background pipeline bridge, and image preview cache for the Rune workbench.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use manga_core::ArchiveFormat;
+use manga_core::BubbleKind;
+use manga_core::PageDocument;
+use manga_core::PageStage;
+use manga_core::PipelineConfig;
+use manga_core::ProjectState;
+use manga_core::TextOrientation;
+use manga_core::TranslationBackend;
+use rune::AppHandle;
+use rune::Pixels;
+use rune::TextEdit;
+
+/// Which visual layer the center canvas displays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewMode {
+    #[default]
+    BestResult,
+    Final,
+    Inpainted,
+    Overlay,
+    Original,
+    SplitCompare,
+}
+
+impl PreviewMode {
+    /// Human-readable Chinese label for tab buttons.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BestResult => "实时进度图",
+            Self::Final => "翻译成图",
+            Self::Inpainted => "去字底图",
+            Self::Overlay => "气泡与文字定位",
+            Self::Original => "原图",
+            Self::SplitCompare => "原图/译图对比",
+        }
+    }
+}
+
+/// Which translation engine tab is active (strictly dual-mode, no hybrid).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EngineKind {
+    #[default]
+    LocalHyMt3,
+    RemoteOpenAi,
+}
+
+/// Editable fields for the currently selected page's bubbles.
+#[derive(Clone, Default)]
+pub struct BubbleEditEntry {
+    pub bubble_id: usize,
+    pub edit_zh: TextEdit,
+}
+
+/// Which single stage button was triggered for isolated testing on the active page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleStage {
+    Bubbles,
+    TextLoc,
+    Ocr,
+    Inpaint,
+    Translate,
+    Typeset,
+}
+
+impl SingleStage {
+    /// Human-readable Chinese label for single-stage test buttons.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bubbles => "1. 气泡识别",
+            Self::TextLoc => "2. 文字定位",
+            Self::Ocr => "3. PP-OCR",
+            Self::Inpaint => "4. 去字修补",
+            Self::Translate => "5. 翻译",
+            Self::Typeset => "6. 嵌字渲染",
+        }
+    }
+}
+
+/// Complete Rune application state for the manga translation workbench.
+pub struct WorkbenchState {
+    pub handle: Option<AppHandle<WorkbenchState>>,
+    pub project: ProjectState,
+    pub selected_page: usize,
+    pub selected_bubble: usize,
+    pub preview_mode: PreviewMode,
+    pub auto_follow: bool,
+    pub running: bool,
+    pub retranslating: bool,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub status_line: String,
+    pub current_stage_label: String,
+    pub drop_hover: bool,
+
+    // Streaming GPU textures refreshed directly from background pipeline or page selection.
+    pub original_pixels: Pixels,
+    pub stage_pixels: Pixels,
+
+    // Translation engine & stage tuning UI inputs.
+    pub engine_kind: EngineKind,
+    pub remote_base_url: TextEdit,
+    pub remote_api_key: TextEdit,
+    pub remote_model: TextEdit,
+    pub local_model_path: TextEdit,
+    pub proxy_url: TextEdit,
+    pub bubble_thresh_input: TextEdit,
+    pub text_thresh_input: TextEdit,
+    pub font_scale_input: TextEdit,
+
+    // Per-bubble editable Chinese translation buffers for `selected_page`.
+    pub bubble_edits: Vec<BubbleEditEntry>,
+    pub scratch_edit: TextEdit,
+}
+
+impl Default for WorkbenchState {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl WorkbenchState {
+    /// Creates an initial workbench state wired to an optional `AppHandle`.
+    #[must_use]
+    pub fn new(handle: Option<AppHandle<WorkbenchState>>) -> Self {
+        let config = PipelineConfig::default();
+        let proxy_text = config.proxy_url.clone().unwrap_or_default();
+        let bubble_thresh_str = format!("{:.2}", config.bubble_score_thresh);
+        let text_thresh_str = format!("{:.2}", config.text_det_thresh);
+        let font_scale_str = format!("{:.2}", config.default_font_scale);
+        let local_model = match &config.backend {
+            TranslationBackend::LocalHyMt3 { model_path, .. } => model_path.display().to_string(),
+            TranslationBackend::RemoteOpenAi { .. } => "models/Hy-MT3-1.8B-Q8_0.gguf".to_string(),
+        };
+
+        Self {
+            handle,
+            project: ProjectState {
+                title: "未命名漫画工程".to_string(),
+                input_path: None,
+                pages: Vec::new(),
+                config,
+            },
+            selected_page: 0,
+            selected_bubble: 0,
+            preview_mode: PreviewMode::BestResult,
+            auto_follow: true,
+            running: false,
+            retranslating: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            status_line: "拖入 .cbz / .zip / 图片或文件夹，点击“开始全自动翻译”即可流水线处理".to_string(),
+            current_stage_label: "待命".to_string(),
+            drop_hover: false,
+            original_pixels: Pixels::new(),
+            stage_pixels: Pixels::new(),
+            engine_kind: EngineKind::LocalHyMt3,
+            remote_base_url: TextEdit::new("https://api.openai.com/v1"),
+            remote_api_key: TextEdit::new(std::env::var("RANGA_OPENAI_API_KEY").unwrap_or_default()),
+            remote_model: TextEdit::new("gpt-4o-mini"),
+            local_model_path: TextEdit::new(local_model),
+            proxy_url: TextEdit::new(proxy_text),
+            bubble_thresh_input: TextEdit::new(bubble_thresh_str),
+            text_thresh_input: TextEdit::new(text_thresh_str),
+            font_scale_input: TextEdit::new(font_scale_str),
+            bubble_edits: Vec::new(),
+            scratch_edit: TextEdit::default(),
+        }
+    }
+
+    /// Populates a realistic showcase state (used for `--snap` headless UI verification).
+    pub fn load_demo_scene(&mut self) {
+        let work_dir = PathBuf::from("artifacts/e2e-work");
+        let project_json = work_dir.join("project.json");
+        if project_json.is_file()
+            && let Ok(loaded) = ProjectState::load_from_file(&project_json)
+        {
+            self.project = loaded;
+            self.selected_page = 0;
+            self.selected_bubble = 0;
+            self.status_line = format!("已载入示例工程：{}（{} 页）", self.project.title, self.project.pages.len());
+            self.current_stage_label = "嵌字已完成".to_string();
+            self.sync_bubble_edits();
+            self.refresh_active_previews();
+            return;
+        }
+        let sample_cbz = PathBuf::from("artifacts/fixtures/sample_manga.cbz");
+        if sample_cbz.is_file() {
+            self.import_input_path(&sample_cbz);
+        }
+    }
+
+    /// Imports one or multiple dropped/picked paths (`.cbz`, `.zip`, folder, or multiple images).
+    pub fn import_dropped_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            self.import_input_path(&paths[0]);
+            return;
+        }
+        if self.running || self.retranslating {
+            self.status_line = "流水线正在运行，请先等待完成或停止再导入".to_string();
+            return;
+        }
+        let work_source = self.project.config.work_dir.join("source");
+        if work_source.exists()
+            && let Err(err) = std::fs::remove_dir_all(&work_source)
+        {
+            self.status_line = format!("清理工作区失败：{err}");
+            return;
+        }
+        if let Err(err) = std::fs::create_dir_all(&work_source) {
+            self.status_line = format!("创建工作区失败：{err}");
+            return;
+        }
+        let mut all_pages = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            let sub = work_source.join(format!("batch_{i:03}"));
+            if let Ok(mut pages) = manga_core::import_source(path, &sub) {
+                all_pages.append(&mut pages);
+            }
+        }
+        if all_pages.is_empty() {
+            self.status_line = "拖入的文件中未找到支持的漫画或压缩包".to_string();
+            return;
+        }
+        all_pages.sort_by(|a, b| manga_core::natural_cmp(&a.name, &b.name));
+        for (idx, p) in all_pages.iter_mut().enumerate() {
+            p.index = idx;
+        }
+        let count = all_pages.len();
+        self.project.title = "批量漫画工程".to_string();
+        self.project.input_path = Some(paths[0].clone());
+        self.project.pages = all_pages;
+        self.selected_page = 0;
+        self.selected_bubble = 0;
+        self.current_stage_label = "已导入".to_string();
+        self.status_line = format!("已导入 {count} 页漫画，点击“开始全自动翻译”");
+        self.sync_bubble_edits();
+        self.refresh_active_previews();
+    }
+
+    /// Imports a `.cbz`, `.zip`, folder, or single image into the workbench.
+    pub fn import_input_path(&mut self, path: &Path) {
+        if self.running || self.retranslating {
+            self.status_line = "流水线正在运行，请先停止再导入新漫画".to_string();
+            return;
+        }
+        let work_source = self.project.config.work_dir.join("source");
+        match manga_core::import_source(path, &work_source) {
+            Ok(pages) => {
+                let count = pages.len();
+                self.project.title = path
+                    .file_stem()
+                    .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
+                self.project.input_path = Some(path.to_path_buf());
+                self.project.pages = pages;
+                self.selected_page = 0;
+                self.selected_bubble = 0;
+                self.current_stage_label = "已导入".to_string();
+                self.status_line = format!("已导入 {}（共 {count} 页），点击“开始全自动翻译”", path.display());
+                self.sync_bubble_edits();
+                self.refresh_active_previews();
+            }
+            Err(err) => {
+                self.status_line = format!("导入失败：{err}");
+            }
+        }
+    }
+
+    /// Starts the automated 6-stage pipeline on a background thread with live UI updates.
+    pub fn start_auto_pipeline(&mut self) {
+        if self.running {
+            return;
+        }
+        if self.project.pages.is_empty() {
+            self.status_line = "请先导入 .cbz / .zip / 文件夹或漫画图片".to_string();
+            return;
+        }
+        self.apply_engine_settings();
+        self.running = true;
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.current_stage_label = "正在初始化模型…".to_string();
+        self.status_line = "全自动流水线启动中…".to_string();
+
+        let project_clone = self.project.clone();
+        let cancel = self.cancel_flag.clone();
+        let Some(handle) = self.handle.clone() else {
+            self.running = false;
+            self.status_line = "无法启动后台任务（无窗口句柄）".to_string();
+            return;
+        };
+
+        let progress_handle = handle.clone();
+        manga_pipeline::spawn_pipeline(
+            project_clone,
+            cancel,
+            move |ev| {
+                let page_idx = ev.page_index;
+                let total = ev.total_pages;
+                let stage_text = ev.stage.label_zh().to_string();
+                let snapshot = ev.page_snapshot;
+                let preview = ev.preview_rgba;
+                let h = progress_handle.clone();
+                h.update(move |state, tx| {
+                    if let Some(slot) = state.project.pages.get_mut(page_idx) {
+                        *slot = snapshot;
+                    }
+                    state.current_stage_label = stage_text.clone();
+                    state.status_line = format!(
+                        "自动处理中：第 {}/{} 页 · {}",
+                        page_idx + 1,
+                        total,
+                        stage_text
+                    );
+                    if state.auto_follow && state.selected_page != page_idx {
+                        state.selected_page = page_idx;
+                        state.selected_bubble = 0;
+                        state.load_original_for_selected();
+                    }
+                    if state.selected_page == page_idx {
+                        state.sync_bubble_edits();
+                        if let Some((w, h, rgba)) = preview {
+                            state.stage_pixels.set(w, h, rgba);
+                        } else {
+                            state.load_stage_for_selected();
+                        }
+                    }
+                    tx.instant();
+                });
+            },
+            move |result| {
+                let h = handle.clone();
+                h.update(move |state, tx| {
+                    state.running = false;
+                    match result {
+                        Ok(done_project) => {
+                            let save_path = done_project.config.work_dir.join("project.json");
+                            let save_note = match done_project.save_to_file(&save_path) {
+                                Ok(()) => String::new(),
+                                Err(err) => format!("（工程保存失败：{err}）"),
+                            };
+                            state.project = done_project;
+                            state.current_stage_label = "全部完成".to_string();
+                            state.status_line = format!(
+                                "全部 {} 页处理完成，可校对气泡并导出 .cbz / .zip{save_note}",
+                                state.project.pages.len()
+                            );
+                            state.sync_bubble_edits();
+                            state.refresh_active_previews();
+                        }
+                        Err(manga_pipeline::PipelineError::Cancelled) => {
+                            state.current_stage_label = "已停止".to_string();
+                            state.status_line = "流水线已手动停止".to_string();
+                        }
+                        Err(err) => {
+                            state.current_stage_label = "失败".to_string();
+                            state.status_line = format!("流水线异常：{err}");
+                        }
+                    }
+                    tx.instant();
+                });
+            },
+        );
+    }
+
+    /// Requests cooperative cancellation of the active pipeline run.
+    pub fn stop_pipeline(&mut self) {
+        if self.running {
+            self.cancel_flag.store(true, Ordering::Relaxed);
+            self.status_line = "正在停止流水线，当前步骤完成后立即中止…".to_string();
+        }
+    }
+
+    /// Selects a page from the left queue and updates both original and stage previews.
+    pub fn select_page(&mut self, index: usize) {
+        if index < self.project.pages.len() {
+            self.selected_page = index;
+            self.selected_bubble = 0;
+            self.sync_bubble_edits();
+            self.refresh_active_previews();
+        }
+    }
+
+    /// Switches preview layer mode and refreshes `stage_pixels`.
+    pub fn set_preview_mode(&mut self, mode: PreviewMode) {
+        self.preview_mode = mode;
+        self.load_stage_for_selected();
+    }
+
+    /// Commits edited Chinese text for bubbles on the active page and re-renders immediately.
+    pub fn apply_edits_and_rerender(&mut self) {
+        if self.running || self.retranslating {
+            self.status_line = "流水线运行期间暂不可修改嵌字，请等待当前步骤完成".to_string();
+            return;
+        }
+        let idx = self.selected_page;
+        let Some(page) = self.project.pages.get_mut(idx) else {
+            return;
+        };
+        for entry in &self.bubble_edits {
+            if let Some(bubble) = page.bubbles.iter_mut().find(|b| b.id == entry.bubble_id) {
+                bubble.translated_zh = entry.edit_zh.text.clone();
+            }
+        }
+        match manga_pipeline::rerender_single_page(page, &self.project.config) {
+            Ok((w, h, rgba)) => {
+                self.stage_pixels.set(w, h, rgba);
+                self.status_line = match self
+                    .project
+                    .save_to_file(&self.project.config.work_dir.join("project.json"))
+                {
+                    Ok(()) => format!("已重绘第 {} 页嵌字效果", idx + 1),
+                    Err(err) => format!("已重绘第 {} 页（保存工程失败：{err}）", idx + 1),
+                };
+            }
+            Err(err) => {
+                self.status_line = format!("重绘失败：{err}");
+            }
+        }
+    }
+
+    /// Toggles vertical vs horizontal typesetting override for one bubble and re-renders.
+    pub fn toggle_bubble_orientation(&mut self, bubble_id: usize) {
+        let idx = self.selected_page;
+        if let Some(page) = self.project.pages.get_mut(idx)
+            && let Some(bubble) = page.bubbles.iter_mut().find(|b| b.id == bubble_id)
+        {
+            let next = match bubble.layout_override {
+                Some(TextOrientation::Vertical) => TextOrientation::Horizontal,
+                Some(TextOrientation::Horizontal) => TextOrientation::Vertical,
+                None => {
+                    if bubble.safe_rect.height >= bubble.safe_rect.width * 1.15 {
+                        TextOrientation::Horizontal
+                    } else {
+                        TextOrientation::Vertical
+                    }
+                }
+            };
+            bubble.layout_override = Some(next);
+        }
+        self.apply_edits_and_rerender();
+    }
+
+    /// Re-translates only the active page using the currently selected local or remote backend.
+    pub fn retranslate_active_page(&mut self) {
+        if self.running || self.retranslating {
+            self.status_line = "当前已有翻译任务正在运行，请等待完成".to_string();
+            return;
+        }
+        self.apply_engine_settings();
+        let idx = self.selected_page;
+        let Some(page) = self.project.pages.get(idx).cloned() else {
+            return;
+        };
+        let expected_name = page.name.clone();
+        let config = self.project.config.clone();
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.retranslating = true;
+        self.status_line = format!("正在重翻第 {} 页…", idx + 1);
+        std::thread::spawn(move || {
+            let mut page_work = page;
+            let res = manga_pipeline::retranslate_single_page(&mut page_work, &config);
+            handle.update(move |state, tx| {
+                state.retranslating = false;
+                match res {
+                    Ok((w, h, rgba)) => {
+                        let same_page = state
+                            .project
+                            .pages
+                            .get(idx)
+                            .is_some_and(|p| p.name == expected_name);
+                        if same_page {
+                            if let Some(slot) = state.project.pages.get_mut(idx) {
+                                *slot = page_work;
+                            }
+                            if state.selected_page == idx {
+                                state.sync_bubble_edits();
+                                state.stage_pixels.set(w, h, rgba);
+                            }
+                            state.status_line = match state
+                                .project
+                                .save_to_file(&state.project.config.work_dir.join("project.json"))
+                            {
+                                Ok(()) => format!("第 {} 页重翻并嵌字完成", idx + 1),
+                                Err(err) => format!("第 {} 页重翻完成（保存失败：{err}）", idx + 1),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        state.status_line = format!("重翻失败：{err}");
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Exports all translated pages to `.cbz`, `.zip`, or a folder.
+    pub fn export_to_path(&mut self, output: &Path, fmt: ArchiveFormat) {
+        if self.project.pages.is_empty() {
+            self.status_line = "没有可导出的页面".to_string();
+            return;
+        }
+        match manga_core::export_pages(&self.project.pages, output, fmt) {
+            Ok(written) => {
+                self.status_line = format!("成功导出 {written} 页到 {}", output.display());
+            }
+            Err(err) => {
+                self.status_line = format!("导出失败：{err}");
+            }
+        }
+    }
+
+    /// Runs a single isolated pipeline stage on `selected_page` for interactive testing and tuning.
+    pub fn run_single_stage_test(&mut self, stage: SingleStage) {
+        if self.running || self.retranslating {
+            self.status_line = "当前已有任务正在运行，请等待完成后再测试单步".to_string();
+            return;
+        }
+        self.apply_engine_settings();
+        let idx = self.selected_page;
+        let Some(page) = self.project.pages.get(idx).cloned() else {
+            self.status_line = "请先导入漫画页面再测试单步".to_string();
+            return;
+        };
+        let expected_name = page.name.clone();
+        let config = self.project.config.clone();
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+
+        self.retranslating = true;
+        self.current_stage_label = format!("单步测试：{}", stage.label());
+        self.status_line = format!("正在测试第 {} 页 · {}…", idx + 1, stage.label());
+
+        std::thread::spawn(move || {
+            type StageOutcome = (Option<(u32, u32, Vec<u8>)>, PreviewMode);
+            let mut work = page;
+            let outcome: Result<StageOutcome, manga_pipeline::PipelineError> = match stage {
+                    SingleStage::Bubbles => manga_pipeline::stage_bubbles(&mut work, &config)
+                        .map(|px| (Some(px), PreviewMode::Overlay)),
+                    SingleStage::TextLoc => manga_pipeline::stage_text_loc(&mut work, &config)
+                        .map(|px| (Some(px), PreviewMode::Overlay)),
+                    SingleStage::Ocr => manga_pipeline::stage_ocr(&mut work, &config)
+                        .map(|()| (None, PreviewMode::Overlay)),
+                    SingleStage::Inpaint => manga_pipeline::stage_inpaint(&mut work, &config)
+                        .map(|px| (Some(px), PreviewMode::Inpainted)),
+                    SingleStage::Translate => manga_pipeline::stage_translate(&mut work, &config, None)
+                        .map(|_| (None, PreviewMode::BestResult)),
+                    SingleStage::Typeset => manga_pipeline::stage_typeset(&mut work, &config)
+                        .map(|px| (Some(px), PreviewMode::Final)),
+                };
+
+            handle.update(move |state, tx| {
+                state.retranslating = false;
+                match outcome {
+                    Ok((maybe_px, target_mode)) => {
+                        let same_page = state
+                            .project
+                            .pages
+                            .get(idx)
+                            .is_some_and(|p| p.name == expected_name);
+                        if same_page {
+                            if let Some(slot) = state.project.pages.get_mut(idx) {
+                                *slot = work;
+                            }
+                            if state.selected_page == idx {
+                                state.preview_mode = target_mode;
+                                state.sync_bubble_edits();
+                                if let Some((w, h, rgba)) = maybe_px {
+                                    state.stage_pixels.set(w, h, rgba);
+                                } else {
+                                    state.load_stage_for_selected();
+                                }
+                            }
+                            state.current_stage_label = stage.label().to_string();
+                            state.status_line = match state
+                                .project
+                                .save_to_file(&state.project.config.work_dir.join("project.json"))
+                            {
+                                Ok(()) => format!("第 {} 页 {} 测试完成", idx + 1, stage.label()),
+                                Err(err) => format!("第 {} 页 {} 完成（保存失败：{err}）", idx + 1, stage.label()),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        state.current_stage_label = "单步失败".to_string();
+                        state.status_line = format!("{} 失败：{err}", stage.label());
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Applies UI text inputs into `project.config`.
+    pub fn apply_engine_settings(&mut self) {
+        let proxy = self.proxy_url.text.trim();
+        self.project.config.proxy_url = if proxy.is_empty() {
+            None
+        } else {
+            Some(proxy.to_string())
+        };
+        if let Ok(v) = self.bubble_thresh_input.text.trim().parse::<f32>() {
+            self.project.config.bubble_score_thresh = v.clamp(0.1, 0.95);
+        }
+        if let Ok(v) = self.text_thresh_input.text.trim().parse::<f32>() {
+            self.project.config.text_det_thresh = v.clamp(0.05, 0.90);
+        }
+        if let Ok(v) = self.font_scale_input.text.trim().parse::<f32>() {
+            self.project.config.default_font_scale = v.clamp(0.4, 2.5);
+        }
+        self.project.config.backend = match self.engine_kind {
+            EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
+                server_url: "http://127.0.0.1:8089/v1".to_string(),
+                model_path: PathBuf::from(self.local_model_path.text.trim()),
+                llama_server_path: None,
+                temperature: 0.7,
+                top_p: 0.6,
+                top_k: 20,
+                repetition_penalty: 1.05,
+            },
+            EngineKind::RemoteOpenAi => TranslationBackend::RemoteOpenAi {
+                base_url: self.remote_base_url.text.trim().to_string(),
+                api_key: self.remote_api_key.text.trim().to_string(),
+                model: self.remote_model.text.trim().to_string(),
+                temperature: 0.7,
+            },
+        };
+    }
+
+    /// Computes aggregate completed stage progress across all pages.
+    #[must_use]
+    pub fn overall_progress(&self) -> f32 {
+        if self.project.pages.is_empty() {
+            return 0.0;
+        }
+        let sum: f32 = self
+            .project
+            .pages
+            .iter()
+            .map(|p| p.stage.progress_fraction())
+            .sum();
+        (sum / self.project.pages.len() as f32).clamp(0.0, 1.0)
+    }
+
+    /// Returns a display tag for a bubble kind.
+    #[must_use]
+    pub fn bubble_kind_label(kind: BubbleKind) -> &'static str {
+        match kind {
+            BubbleKind::Speech => "气泡对话",
+            BubbleKind::FreeText => "画面拟声词",
+        }
+    }
+
+    /// Syncs `bubble_edits` from the currently selected page.
+    pub fn sync_bubble_edits(&mut self) {
+        let Some(page) = self.project.pages.get(self.selected_page) else {
+            self.bubble_edits.clear();
+            return;
+        };
+        let mut ordered = page.bubbles.clone();
+        ordered.sort_by_key(|b| b.reading_order);
+        self.bubble_edits = ordered
+            .into_iter()
+            .map(|b| BubbleEditEntry {
+                bubble_id: b.id,
+                edit_zh: TextEdit::new(b.translated_zh),
+            })
+            .collect();
+    }
+
+    /// Refreshes both original and current stage pixel buffers for `selected_page`.
+    pub fn refresh_active_previews(&mut self) {
+        self.load_original_for_selected();
+        self.load_stage_for_selected();
+    }
+
+    fn load_original_for_selected(&self) {
+        let Some(page) = self.project.pages.get(self.selected_page) else {
+            return;
+        };
+        push_image_file_to_pixels(&page.source_image_path, &self.original_pixels);
+    }
+
+    fn load_stage_for_selected(&self) {
+        let Some(page) = self.project.pages.get(self.selected_page) else {
+            return;
+        };
+        let target: &Path = match self.preview_mode {
+            PreviewMode::Original => &page.source_image_path,
+            PreviewMode::Overlay => page
+                .overlay_image_path
+                .as_deref()
+                .unwrap_or(&page.source_image_path),
+            PreviewMode::Inpainted => page
+                .inpainted_image_path
+                .as_deref()
+                .unwrap_or(&page.source_image_path),
+            PreviewMode::Final | PreviewMode::BestResult | PreviewMode::SplitCompare => {
+                best_preview_path(page)
+            }
+        };
+        push_image_file_to_pixels(target, &self.stage_pixels);
+    }
+}
+
+fn best_preview_path(page: &PageDocument) -> &Path {
+    match page.stage {
+        PageStage::TypesetDone | PageStage::Translated => page
+            .rendered_image_path
+            .as_deref()
+            .or(page.inpainted_image_path.as_deref())
+            .or(page.overlay_image_path.as_deref())
+            .unwrap_or(&page.source_image_path),
+        PageStage::Inpainted => page
+            .inpainted_image_path
+            .as_deref()
+            .or(page.overlay_image_path.as_deref())
+            .unwrap_or(&page.source_image_path),
+        PageStage::BubblesDetected | PageStage::TextLocated | PageStage::OcrDone => page
+            .overlay_image_path
+            .as_deref()
+            .unwrap_or(&page.source_image_path),
+        PageStage::Pending | PageStage::Failed { .. } => &page.source_image_path,
+    }
+}
+
+fn push_image_file_to_pixels(path: &Path, pixels: &Pixels) {
+    if let Ok(img) = image::open(path) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        pixels.set(w, h, rgba.into_raw());
+    }
+}
