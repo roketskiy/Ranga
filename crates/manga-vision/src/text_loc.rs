@@ -1,4 +1,4 @@
-//! Stage 2: Fine-grained text-line localization inside bubbles and free-text crops via PP-OCRv5 detector.
+//! Stage 2: Fine-grained text-line localization via the PP-OCRv6 manga detector.
 
 use image::DynamicImage;
 use image::RgbImage;
@@ -34,7 +34,7 @@ struct DetMap {
     scale_y: f32,
 }
 
-/// Runs `ppocrv5-server-det` inside each detected region to locate precise text lines and filter furigana.
+/// Locates precise text lines in detected regions and filters furigana.
 pub fn locate_text_lines(
     env: &Environment,
     models: &ModelPaths,
@@ -48,7 +48,7 @@ pub fn locate_text_lines(
     locate_text_lines_with_session(&mut session, image, regions, masks, det_thresh, furigana_ratio)
 }
 
-/// Runs Stage 2 text-line location using a preloaded PP-OCRv5 detector session.
+/// Runs Stage 2 text-line location using a preloaded PP-OCRv6 manga detector.
 pub fn locate_text_lines_with_session(
     session: &mut Session,
     image: &DynamicImage,
@@ -215,7 +215,7 @@ fn run_det_on_roi(
     let out_w = shape.get(3).copied().unwrap_or(0);
     if out_h < det_h as usize || out_w < det_w as usize {
         return Err(VisionError::Shape(format!(
-            "PP-OCRv5 det output shape mismatch: {shape:?}"
+            "PP-OCRv6 manga det output shape mismatch: {shape:?}"
         )));
     }
     let flat = match prob.as_slice() {
@@ -302,11 +302,11 @@ fn build_text_lines(
 }
 
 fn fill_imagenet_white(tensor: &mut Array4<f32>) {
-    // BGR channel order matches PaddleOCR DetResizeForTest/NormalizeImage.
+    // The manga model normalizes BGR channels in the order used by its reference implementation.
     let white_bgr = [
-        (1.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2],
-        (1.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1],
         (1.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0],
+        (1.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1],
+        (1.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2],
     ];
     let plane_len = tensor.shape()[2] * tensor.shape()[3];
     if let Some(raw) = tensor.as_slice_mut() {
@@ -346,9 +346,9 @@ fn copy_crop_bgr_imagenet(
                 let r = f32::from(src_row[s]) * inv255;
                 let g = f32::from(src_row[s + 1]) * inv255;
                 let b = f32::from(src_row[s + 2]) * inv255;
-                p0[dst_off + lx] = (b - m2) * s2;
+                p0[dst_off + lx] = (b - m0) * s0;
                 p1[dst_off + lx] = (g - m1) * s1;
-                p2[dst_off + lx] = (r - m0) * s0;
+                p2[dst_off + lx] = (r - m2) * s2;
             }
         }
     }

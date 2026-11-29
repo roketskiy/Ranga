@@ -119,7 +119,7 @@ pub fn stage_text_loc(
     Ok((w, h, overlay.into_raw()))
 }
 
-/// Standalone Stage 3: runs PP-OCRv5 recognition on located text lines.
+/// Standalone Stage 3: recognizes located text lines with PP-OCRv6 manga.
 pub fn stage_ocr(page: &mut PageDocument, config: &PipelineConfig) -> Result<(), PipelineError> {
     if page.bubbles.is_empty() || page.bubbles.iter().all(|b| b.lines.is_empty()) {
         let _preview = stage_text_loc(page, config)?;
@@ -364,7 +364,7 @@ where
             return Err(PipelineError::Cancelled);
         }
 
-        // Sub-pass 1C: Cross-page width-bucketed PP-OCRv5 recognition (chunks bound high-res RAM).
+            // Sub-pass 1C: Cross-page equal-width manga recognition (chunks bound high-res RAM).
         {
             let mut ocr_sessions = manga_vision::OcrSessions::load(&ort_env, &models)?;
             const OCR_CHUNK: usize = 8;

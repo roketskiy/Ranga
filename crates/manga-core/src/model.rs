@@ -335,7 +335,7 @@ fn default_bubble_score_thresh() -> f32 {
 }
 
 fn default_text_det_thresh() -> f32 {
-    0.30
+    0.15
 }
 
 fn default_furigana_ratio() -> f32 {

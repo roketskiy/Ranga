@@ -1,4 +1,4 @@
-//! Stage 3: Japanese manga text recognition using PP-OCRv5 (`cls` + `server_rec` + `ppocrv5_dict.txt`).
+//! Stage 3: Japanese manga recognition using PP-OCRv6 manga and PP-OCRv5 orientation classification.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +18,7 @@ use crate::VisionError;
 use crate::runtime::ModelPaths;
 use crate::runtime::build_session;
 
-/// Preloaded sessions and dictionary for Stage 3 PP-OCRv5 recognition.
+/// Preloaded sessions and dictionary for Stage 3 manga text recognition.
 pub struct OcrSessions {
     pub cls: ort::session::Session,
     pub rec: ort::session::Session,
@@ -26,7 +26,7 @@ pub struct OcrSessions {
 }
 
 impl OcrSessions {
-    /// Loads PP-OCRv5 classification, recognition, and dictionary once for batch reuse.
+    /// Loads orientation classification, manga recognition, and dictionary for batch reuse.
     pub fn load(env: &Environment, models: &ModelPaths) -> Result<Self, VisionError> {
         let dict_raw = std::fs::read_to_string(&models.ppocr_dict).map_err(|source| VisionError::Io {
             path: models.ppocr_dict.clone(),
@@ -39,7 +39,7 @@ impl OcrSessions {
     }
 }
 
-/// Recognizes Japanese text inside every non-furigana `TextLine` via PP-OCRv5.
+/// Recognizes Japanese text inside every non-furigana `TextLine`.
 pub fn recognize_page_ocr(
     env: &Environment,
     models: &ModelPaths,
@@ -50,7 +50,7 @@ pub fn recognize_page_ocr(
     recognize_page_ocr_with_sessions(&mut sessions, image, regions)
 }
 
-/// Runs Stage 3 PP-OCRv5 recognition on one page using preloaded sessions and dictionary.
+/// Runs Stage 3 manga recognition on one page using preloaded sessions and dictionary.
 pub fn recognize_page_ocr_with_sessions(
     sessions: &mut OcrSessions,
     image: &DynamicImage,
@@ -60,7 +60,7 @@ pub fn recognize_page_ocr_with_sessions(
     recognize_pages_ocr_with_sessions(sessions, &mut one)
 }
 
-/// Runs Stage 3 PP-OCRv5 recognition across multiple pages in one width-bucketed batch pass.
+/// Runs Stage 3 manga recognition across pages using equal-width batches.
 pub fn recognize_pages_ocr_with_sessions(
     sessions: &mut OcrSessions,
     pages: &mut [(&DynamicImage, &mut [BubbleRegion])],
@@ -136,7 +136,7 @@ pub fn recognize_pages_ocr_with_sessions(
         }
     }
 
-    let mut buckets: BTreeMap<u32, Vec<(PreparedLine, u32)>> = BTreeMap::new();
+    let mut buckets: BTreeMap<u32, Vec<PreparedLine>> = BTreeMap::new();
     for mut line in prepared {
         let crop = if !line.horizontal {
             image::imageops::rotate270(&line.crop)
@@ -148,20 +148,18 @@ pub fn recognize_pages_ocr_with_sessions(
         let (width, height) = crop.dimensions();
         let target_w = (width as f32 * (48.0 / height as f32))
             .round()
-            .clamp(32.0, 2048.0) as u32;
-        line.crop = image::imageops::resize(&crop, target_w, 48, FilterType::CatmullRom);
-        // Bucket widths to 32-px steps so CUDA caches a small set of batch shapes across pages.
-        let bucket_w = (target_w + 16).div_ceil(32).max(1) * 32;
-        buckets.entry(bucket_w).or_default().push((line, target_w));
+            .clamp(16.0, 2048.0) as u32;
+        line.crop = image::imageops::resize(&crop, target_w, 48, FilterType::Triangle);
+        // Match the model's reference preprocessing without padding individual lines.
+        buckets.entry(target_w).or_default().push(line);
     }
 
     let rec_batch_size = batch_size(rec_session);
-    for (bucket_w, items) in buckets {
+    for (width, items) in buckets {
         for chunk in items.chunks(rec_batch_size) {
-            // Match PaddleOCR batch zero-padding (0.0) so right-side bucket padding does not induce high-contrast edges.
-            let mut input = Array4::<f32>::zeros((chunk.len(), 3, 48, bucket_w as usize));
-            for (idx, (line, _)) in chunk.iter().enumerate() {
-                write_bgr_half_slice(&mut input, idx, &line.crop, 8);
+            let mut input = Array4::<f32>::zeros((chunk.len(), 3, 48, width as usize));
+            for (idx, line) in chunk.iter().enumerate() {
+                write_bgr_half_slice(&mut input, idx, &line.crop, 0);
             }
             let tensor = Tensor::from_array(input)?;
             let outputs = rec_session.run(ort::inputs!["x" => tensor])?;
@@ -176,7 +174,7 @@ pub fn recognize_pages_ocr_with_sessions(
                 )));
             }
 
-            for ((item, _), logits) in chunk.iter().zip(logits.outer_iter()) {
+            for (item, logits) in chunk.iter().zip(logits.outer_iter()) {
                 let (text, conf) = ctc_greedy_decode(logits, dict);
                 let line = &mut pages[item.page_idx].1[item.region_idx].lines[item.line_idx];
                 line.text_ja = text.trim().to_string();
@@ -286,7 +284,7 @@ fn ctc_greedy_decode(logits: ndarray::ArrayView2<'_, f32>, dict: &[String]) -> (
 }
 
 fn softmax_peak(step: ndarray::ArrayView1<'_, f32>, max_val: f32, raw_sum: f32) -> f32 {
-    // PP-OCRv5 ONNX rec already outputs softmax probabilities; avoid squashing them a second time.
+    // Some ONNX recognizers already output softmax probabilities.
     if (raw_sum - 1.0).abs() < 0.05 && (0.0..=1.0).contains(&max_val) {
         return max_val;
     }

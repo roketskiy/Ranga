@@ -36,7 +36,7 @@ fn print_usage() {
     println!("  archive-roundtrip <input> <output>");
     println!("  translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]");
     println!("  stage-bubbles <image|page.json> <out_dir> [--thresh 0.45] [--no-yolo-seg]");
-    println!("  stage-textloc <page.json|image> <out_dir> [--thresh 0.30] [--furigana-ratio 0.52]");
+    println!("  stage-textloc <page.json|image> <out_dir> [--thresh 0.15] [--furigana-ratio 0.52]");
     println!("  stage-ocr <page.json|image> <out_dir>");
     println!("  stage-inpaint <page.json|image> <out_dir> [--no-lama] [--pad 6]");
     println!("  stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]");
@@ -188,7 +188,7 @@ fn cmd_stage_ocr(args: &[String]) -> anyhow::Result<()> {
     manga_pipeline::stage_ocr(&mut page, &config)?;
     let out_json = out_dir.join("stage3_ocr.json");
     save_page_json(&page, &out_json)?;
-    println!("[Stage 3 PP-OCRv5] 识别完成 -> JSON: {}", out_json.display());
+    println!("[Stage 3 PP-OCRv6 manga] 识别完成 -> JSON: {}", out_json.display());
     for b in &page.bubbles {
         let avg_conf = average_confidence(b);
         println!(

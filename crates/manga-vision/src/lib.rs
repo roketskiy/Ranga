@@ -1,4 +1,4 @@
-//! Vision pipeline: bubble detection, bubble segmentation, text-line location, PP-OCRv5, and LaMa inpainting.
+//! Vision pipeline: bubble detection, segmentation, PP-OCRv6 manga text recognition, and LaMa inpainting.
 
 #![forbid(unsafe_code)]
 

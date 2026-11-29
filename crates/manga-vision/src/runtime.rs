@@ -34,10 +34,10 @@ impl ModelPaths {
         Self {
             bubble_det: models_dir.join("bubble-det.onnx"),
             bubble_seg: models_dir.join("bubble-seg.onnx"),
-            ppocr_det: models_dir.join("ppocrv5-server-det.onnx"),
+            ppocr_det: models_dir.join("ppocrv6-manga-det.onnx"),
             ppocr_cls: models_dir.join("ppocrv5-cls.onnx"),
-            ppocr_rec: models_dir.join("ppocrv5-server-rec.onnx"),
-            ppocr_dict: models_dir.join("ppocrv5_dict.txt"),
+            ppocr_rec: models_dir.join("ppocrv6-manga-rec.onnx"),
+            ppocr_dict: models_dir.join("ppocrv6-manga-dict.txt"),
             lama_inpaint: models_dir.join("lama-manga-dynamic.onnx"),
         }
     }
@@ -61,7 +61,7 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
         ),
         (
             &paths.ppocr_det,
-            "https://huggingface.co/bukuroo/PPOCRv5-ONNX/resolve/main/ppocrv5-server-det.onnx",
+            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
         ),
         (
             &paths.ppocr_cls,
@@ -69,11 +69,11 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
         ),
         (
             &paths.ppocr_rec,
-            "https://huggingface.co/bukuroo/PPOCRv5-ONNX/resolve/main/ppocrv5-server-rec.onnx",
+            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/rec/manga_rec.onnx",
         ),
         (
             &paths.ppocr_dict,
-            "https://huggingface.co/bukuroo/PPOCRv5-ONNX/resolve/main/ppocrv5_dict.txt",
+            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/ppocrv6_dict.txt",
         ),
         (
             &paths.lama_inpaint,
