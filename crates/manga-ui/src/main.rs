@@ -7,6 +7,7 @@ mod views;
 
 use rune::App;
 use rune::AppSpec;
+use rune::ColorScheme;
 
 use state::WorkbenchState;
 
@@ -18,7 +19,7 @@ fn main() {
         on_key: Some(views::on_key),
         ..AppSpec::new("Ranga · 日漫自动翻译工作台", (1400.0, 900.0), WorkbenchState::default, views::build_view)
     };
-    let app = App::new(spec);
+    let app = App::new(spec).color_scheme(ColorScheme::Light);
     let handle = app.handle();
     app.init(move || WorkbenchState::new(Some(handle))).run();
 }

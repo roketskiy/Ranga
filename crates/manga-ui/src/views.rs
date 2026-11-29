@@ -65,17 +65,15 @@ pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-/// Builds the OpenCode Rune-styled three-pane workbench.
+/// Builds the OpenCode Rune-styled three-pane light workbench.
 pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
-    let sys_dark = cx.system_dark();
-    let dark = state.effective_dark(sys_dark);
-    let k = rune_theme_opencode::kit(dark);
+    let k = rune_theme_opencode::kit(false);
     let c = &k.c;
 
-    let sidebar = build_sidebar(state, k, dark);
+    let sidebar = build_sidebar(state, k);
     let main = build_main_pane(state, k);
     let inspector = build_inspector(state, k);
-    let toolbar = build_toolbar(state, k, dark, sys_dark);
+    let toolbar = build_toolbar(state, k);
 
     let toggle = SidebarToggle::new()
         .size(ControlSize::Large)
@@ -118,7 +116,7 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
         .child(split)
 }
 
-fn build_toolbar(state: &WorkbenchState, k: &Kit, dark: bool, sys_dark: bool) -> Toolbar {
+fn build_toolbar(state: &WorkbenchState, k: &Kit) -> Toolbar {
     let labels: [&str; 6] = [
         PreviewMode::ALL[0].label(),
         PreviewMode::ALL[1].label(),
@@ -206,16 +204,6 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, dark: bool, sys_dark: bool) ->
         .build(k)
         .key("export-folder");
 
-    let theme_btn = IconButton::new(&oc::APPEARANCE)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Regular)
-        .help(if dark { "切换为浅色外观" } else { "切换为深色外观" })
-        .on_press(move |s: &mut WorkbenchState| {
-            s.toggle_appearance(sys_dark);
-        })
-        .build(k)
-        .key("theme-toggle");
-
     let inspector_btn = IconButton::new(&shell::INSPECTOR)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
@@ -232,17 +220,16 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, dark: bool, sys_dark: bool) ->
         .trailing(run_btn)
         .trailing(export_archive)
         .trailing(export_dir)
-        .trailing(theme_btn)
         .trailing(inspector_btn)
 }
 
-fn build_sidebar(state: &WorkbenchState, k: &Kit, dark: bool) -> El {
+fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
     let c = &k.c;
     let brand_dot = el()
         .key("brand-dot")
         .size(8.0, 8.0)
         .radius(4.0)
-        .fill(rune_theme_opencode::brand(dark))
+        .fill(rune_theme_opencode::brand(false))
         .a11y_hidden();
 
     let header_title = row()

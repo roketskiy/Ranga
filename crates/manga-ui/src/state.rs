@@ -147,11 +147,10 @@ pub struct WorkbenchState {
     pub bubble_edits: Vec<BubbleEditEntry>,
     pub scratch_edit: TextEdit,
 
-    // OpenCode Rune shell pane & appearance states.
+    // OpenCode Rune shell pane states.
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
     pub settings_expanded: bool,
-    pub dark_override: Option<bool>,
 }
 
 impl Default for WorkbenchState {
@@ -208,20 +207,7 @@ impl WorkbenchState {
             sidebar_pane: PaneState::new(268.0).range(210.0, 380.0),
             inspector_pane: PaneState::new(340.0).range(280.0, 480.0),
             settings_expanded: true,
-            dark_override: None,
         }
-    }
-
-    /// Resolves dark vs light mode from explicit user toggle or host OS preference.
-    #[must_use]
-    pub fn effective_dark(&self, system_dark: bool) -> bool {
-        self.dark_override.unwrap_or(system_dark)
-    }
-
-    /// Toggles between dark and light OpenCode appearance.
-    pub fn toggle_appearance(&mut self, system_dark: bool) {
-        let cur = self.effective_dark(system_dark);
-        self.dark_override = Some(!cur);
     }
 
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).
