@@ -146,14 +146,25 @@ pub fn stage_inpaint(
     let img = image::open(&page.source_image_path)?;
     let masks = PageMaskSet::load_or_fallback(page.masks_dir.as_deref(), &page.bubbles);
 
+    let policy = if matches!(
+        page.stage,
+        PageStage::OcrDone | PageStage::Inpainted | PageStage::Translated | PageStage::TypesetDone
+    ) {
+        manga_vision::NonDialoguePolicy::PreserveOriginal
+    } else {
+        manga_vision::NonDialoguePolicy::EraseAll
+    };
     let inpainted_rgb = manga_vision::inpaint_page(
         &ort_env,
         &models,
         &img,
         &page.bubbles,
         &masks,
-        config.enable_lama_inpainting,
-        config.lama_mask_pad,
+        manga_vision::InpaintOptions {
+            enable_lama: config.enable_lama_inpainting,
+            lama_pad: config.lama_mask_pad,
+            policy,
+        },
     )?;
 
     let stage_dir = ensure_stage_dir(config)?;
@@ -421,6 +432,7 @@ where
                     &page.bubbles,
                     &masks,
                     config.lama_mask_pad,
+                    manga_vision::NonDialoguePolicy::PreserveOriginal,
                 )?;
                 let inpaint_path = stage_dir.join(format!("page_{idx:04}_inpainted.png"));
                 page.inpainted_image_path = Some(inpaint_path.clone());

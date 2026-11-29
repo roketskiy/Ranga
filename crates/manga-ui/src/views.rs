@@ -798,8 +798,12 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
                 .key("empty-inspector-card");
             list = list.child(empty);
         } else {
+            let ocr_done = matches!(
+                page.stage,
+                PageStage::OcrDone | PageStage::Inpainted | PageStage::Translated | PageStage::TypesetDone
+            );
             for bubble in ordered {
-                list = list.child(build_bubble_card(state, &bubble, k));
+                list = list.child(build_bubble_card(state, &bubble, ocr_done, k));
             }
         }
     }
@@ -820,9 +824,15 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         )
 }
 
-fn build_bubble_card(state: &WorkbenchState, bubble: &manga_core::BubbleRegion, k: &Kit) -> El {
+fn build_bubble_card(
+    state: &WorkbenchState,
+    bubble: &manga_core::BubbleRegion,
+    ocr_done: bool,
+    k: &Kit,
+) -> El {
     let c = &k.c;
     let bid = bubble.id;
+    let preserved = ocr_done && bubble.should_preserve_original();
     let edit_ref = state.bubble_edits.iter().find(|e| e.bubble_id == bid);
     let kind_tag = WorkbenchState::bubble_kind_label(bubble.kind);
     let orient_tag = match bubble.layout_override {
@@ -848,6 +858,10 @@ fn build_bubble_card(state: &WorkbenchState, bubble: &manga_core::BubbleRegion, 
                 .variant(if bubble.kind == BubbleKind::Speech { BadgeVariant::Neutral } else { BadgeVariant::Subtle })
                 .build(k),
         );
+
+    if preserved {
+        meta_row = meta_row.child(Badge::new("原样保留").variant(BadgeVariant::Subtle).build(k));
+    }
 
     if !valid_confs.is_empty() {
         let avg = valid_confs.iter().sum::<f32>() / valid_confs.len() as f32;
@@ -877,7 +891,13 @@ fn build_bubble_card(state: &WorkbenchState, bubble: &manga_core::BubbleRegion, 
         .child(meta_row)
         .child(text(ja_line).font(k.ty.small).color(c.text_muted).wrap());
 
-    if let Some(entry) = edit_ref {
+    if preserved {
+        card = card.child(
+            text("纯语气词或表情符号，已保持原图不变")
+                .font(k.ty.caption())
+                .color(c.text_faint),
+        );
+    } else if let Some(entry) = edit_ref {
         let field = TextInput::new(&entry.edit_zh)
             .label(format!("气泡 {} 译文", bubble.reading_order + 1))
             .placeholder("输入中文译文…")

@@ -22,6 +22,21 @@ use crate::VisionError;
 use crate::runtime::ModelPaths;
 use crate::runtime::build_session;
 
+/// Controls whether post-OCR non-dialogue bubbles (hearts, symbols, pure interjections) are kept untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonDialoguePolicy {
+    EraseAll,
+    PreserveOriginal,
+}
+
+/// Configuration for Stage 4 page inpainting.
+#[derive(Clone, Copy, Debug)]
+pub struct InpaintOptions {
+    pub enable_lama: bool,
+    pub lama_pad: i32,
+    pub policy: NonDialoguePolicy,
+}
+
 /// Removes detected Japanese text from `image` into an inpainted RGB image.
 pub fn inpaint_page(
     env: &Environment,
@@ -29,10 +44,15 @@ pub fn inpaint_page(
     image: &DynamicImage,
     regions: &[BubbleRegion],
     masks: &PageMaskSet,
-    enable_lama: bool,
-    lama_pad: i32,
+    opts: InpaintOptions,
 ) -> Result<RgbImage, VisionError> {
-    InpaintSession::new(env, models, enable_lama).inpaint_page(image, regions, masks, lama_pad)
+    InpaintSession::new(env, models, opts.enable_lama).inpaint_page(
+        image,
+        regions,
+        masks,
+        opts.lama_pad,
+        opts.policy,
+    )
 }
 
 /// Reuses a LaMa session across pages, loading it only when a region needs neural inpainting.
@@ -63,20 +83,24 @@ impl<'a> InpaintSession<'a> {
         Ok(())
     }
 
-    /// Removes detected text, preserving textured regions for LaMa.
+    /// Removes detected text, preserving textured regions for LaMa and skipping ignored bubbles per `policy`.
     pub fn inpaint_page(
         &mut self,
         image: &DynamicImage,
         regions: &[BubbleRegion],
         masks: &PageMaskSet,
         lama_pad: i32,
+        policy: NonDialoguePolicy,
     ) -> Result<RgbImage, VisionError> {
+        let preserve = policy == NonDialoguePolicy::PreserveOriginal;
         if regions.iter().any(|region| {
-            !region.lines.is_empty() && matches!(region.inpaint_mode, InpaintMode::LamaInpaint)
+            !region.lines.is_empty()
+                && (!preserve || !region.should_preserve_original())
+                && matches!(region.inpaint_mode, InpaintMode::LamaInpaint)
         }) {
             self.preload()?;
         }
-        inpaint_page_with_session(self.lama.as_mut(), image, regions, masks, lama_pad)
+        inpaint_page_with_session(self.lama.as_mut(), image, regions, masks, lama_pad, policy)
     }
 }
 
@@ -87,12 +111,17 @@ pub fn inpaint_page_with_session(
     regions: &[BubbleRegion],
     masks: &PageMaskSet,
     lama_pad: i32,
+    policy: NonDialoguePolicy,
 ) -> Result<RgbImage, VisionError> {
     let mut canvas = image.to_rgb8();
     let lama_pad = lama_pad.max(1) as f32;
+    let preserve = policy == NonDialoguePolicy::PreserveOriginal;
 
     let mut lama_regions: Vec<&BubbleRegion> = Vec::new();
-    for region in regions.iter().filter(|r| !r.lines.is_empty()) {
+    for region in regions
+        .iter()
+        .filter(|r| !r.lines.is_empty() && (!preserve || !r.should_preserve_original()))
+    {
         match region.inpaint_mode {
             InpaintMode::BubbleSolidFill { rgba } => {
                 paint_solid_bubble(&mut canvas, region, masks.bubble_masks.get(&region.id), rgba);

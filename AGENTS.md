@@ -29,6 +29,8 @@
 
 ## 3. Cargo / Rust：统一通过 `cargo gc` 运行
 
+- 日常开发和验证默认使用 **Debug** 构建。
+- 每次编译 **Release** 版本前，必须先获得用户明确许可；不得将普通开发、测试或性能优化请求视为默认许可。
 - 所有 Cargo 命令必须通过 `cargo gc` 执行，以在构建后自动清理过期构建产物、避免 `target/` 持续膨胀：
   - `cargo gc build`
   - `cargo gc check`

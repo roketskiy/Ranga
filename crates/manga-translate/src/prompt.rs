@@ -98,9 +98,15 @@ pub fn build_single_messages(
         prompt.push_str(ctx.trim());
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&format!(
-        "将以下文本翻译为 {target_language}，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}"
-    ));
+    if is_local_hymt3 {
+        prompt.push_str(&format!(
+            "将以下日语漫画文本准确翻译为 {target_language}，使用自然流畅的口语，只输出翻译结果，不要额外解释：\n\n{source_text}"
+        ));
+    } else {
+        prompt.push_str(&format!(
+            "将以下文本翻译为 {target_language}，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}"
+        ));
+    }
 
     if is_local_hymt3 {
         vec![ChatMessage {

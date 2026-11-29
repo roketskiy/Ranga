@@ -52,10 +52,11 @@ pub fn translate_page(
     ordered_indices.sort_by_key(|&i| page.bubbles[i].reading_order);
 
     for idx in ordered_indices {
-        let src = page.bubbles[idx].source_ja.trim();
-        if src.is_empty() {
+        if page.bubbles[idx].should_preserve_original() {
+            page.bubbles[idx].translated_zh.clear();
             continue;
         }
+        let src = page.bubbles[idx].source_ja.trim();
         let key = (indexed_sources.len() + 1).to_string();
         indexed_sources.push((key.clone(), src.to_string()));
         order_ids.push((idx, key));

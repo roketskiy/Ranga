@@ -102,7 +102,7 @@ pub fn render_translated_page(
 
     for bubble in bubbles {
         let text = bubble.translated_zh.trim();
-        if text.is_empty() {
+        if text.is_empty() || bubble.should_preserve_original() {
             continue;
         }
         let orientation = bubble.layout_override.unwrap_or(
