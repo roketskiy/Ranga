@@ -46,7 +46,7 @@ fn print_usage() {
 fn cmd_archive_roundtrip(args: &[String]) -> anyhow::Result<()> {
     let input = PathBuf::from(args.first().ok_or_else(|| anyhow::anyhow!("missing input path"))?);
     let output = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!("missing output path"))?);
-    let work_dir = PathBuf::from("artifacts/cli-work");
+    let work_dir = manga_core::resolve_project_root().join("artifacts").join("cli-work");
     let pages = manga_core::import_source(&input, &work_dir)?;
     let fmt = ArchiveFormat::from_output_path(&output);
     let written = manga_core::export_pages(&pages, &output, fmt)?;
@@ -64,7 +64,9 @@ fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
     let stem = input
         .file_stem()
         .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
-    let work_dir = PathBuf::from(format!("artifacts/work_{stem}"));
+    let work_dir = manga_core::resolve_project_root()
+        .join("artifacts")
+        .join(format!("work_{stem}"));
     let pages = manga_core::import_source(&input, &work_dir.join("source"))?;
     let mut config = PipelineConfig {
         work_dir: work_dir.clone(),

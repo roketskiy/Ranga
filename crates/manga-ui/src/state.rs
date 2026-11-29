@@ -210,7 +210,8 @@ impl WorkbenchState {
 
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).
     pub fn load_demo_scene(&mut self) {
-        let work_dir = PathBuf::from("artifacts/e2e-work");
+        let root = manga_core::resolve_project_root();
+        let work_dir = root.join("artifacts").join("e2e-work");
         let project_json = work_dir.join("project.json");
         if project_json.is_file()
             && let Ok(loaded) = ProjectState::load_from_file(&project_json)
@@ -224,7 +225,7 @@ impl WorkbenchState {
             self.refresh_active_previews();
             return;
         }
-        let sample_cbz = PathBuf::from("artifacts/fixtures/sample_manga.cbz");
+        let sample_cbz = root.join("artifacts").join("fixtures").join("sample_manga.cbz");
         if sample_cbz.is_file() {
             self.import_input_path(&sample_cbz);
         }
@@ -352,19 +353,54 @@ impl WorkbenchState {
         };
 
         let progress_handle = handle.clone();
+        let mut last_ui_push = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_orig_page: Option<usize> = None;
+        let mut pending_pages: Vec<(usize, PageDocument)> = Vec::new();
         manga_pipeline::spawn_pipeline(
             project_clone,
             cancel,
             move |ev| {
                 let page_idx = ev.page_index;
                 let total = ev.total_pages;
-                let stage_text = ev.stage.label_zh().to_string();
+                let stage = ev.stage.clone();
+                let stage_text = stage.label_zh().to_string();
                 let snapshot = ev.page_snapshot;
-                let preview = ev.preview_rgba;
+                let is_important = matches!(stage, PageStage::TypesetDone) && page_idx + 1 == total;
+                let due_ui_refresh = is_important
+                    || last_ui_push.elapsed() >= std::time::Duration::from_millis(150);
+
+                if !due_ui_refresh {
+                    pending_pages.push((page_idx, snapshot));
+                    return;
+                }
+
+                last_ui_push = std::time::Instant::now();
+                let mut batch = std::mem::take(&mut pending_pages);
+                batch.push((page_idx, snapshot.clone()));
+
+                let switched_page = last_orig_page != Some(page_idx);
+                let orig_rgba = if switched_page {
+                    last_orig_page = Some(page_idx);
+                    read_rgba_off_thread(&snapshot.source_image_path)
+                } else {
+                    None
+                };
+                let preview = ev.preview_rgba.or_else(|| {
+                    if switched_page {
+                        read_rgba_off_thread(best_preview_path(&snapshot))
+                    } else {
+                        None
+                    }
+                });
+
                 let h = progress_handle.clone();
                 h.update(move |state, tx| {
-                    if let Some(slot) = state.project.pages.get_mut(page_idx) {
-                        *slot = snapshot;
+                    for (idx, doc) in batch {
+                        if let Some(slot) = state.project.pages.get_mut(idx) {
+                            *slot = doc;
+                        }
                     }
                     state.current_stage_label = stage_text.clone();
                     state.status_line = format!(
@@ -376,14 +412,14 @@ impl WorkbenchState {
                     if state.auto_follow && state.selected_page != page_idx {
                         state.selected_page = page_idx;
                         state.selected_bubble = 0;
-                        state.load_original_for_selected();
+                        if let Some((w, h, rgba)) = orig_rgba {
+                            state.original_pixels.set(w, h, rgba);
+                        }
                     }
                     if state.selected_page == page_idx {
                         state.sync_bubble_edits();
                         if let Some((w, h, rgba)) = preview {
                             state.stage_pixels.set(w, h, rgba);
-                        } else {
-                            state.load_stage_for_selected();
                         }
                     }
                     tx.instant();
@@ -676,7 +712,9 @@ impl WorkbenchState {
         self.project.config.backend = match self.engine_kind {
             EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
                 server_url: "http://127.0.0.1:8089/v1".to_string(),
-                model_path: PathBuf::from(self.local_model_path.text.trim()),
+                model_path: manga_core::resolve_path_from_root(Path::new(
+                    self.local_model_path.text.trim(),
+                )),
                 llama_server_path: None,
                 temperature: 0.7,
                 top_p: 0.6,
@@ -789,10 +827,16 @@ fn best_preview_path(page: &PageDocument) -> &Path {
     }
 }
 
+fn read_rgba_off_thread(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let resolved = manga_core::resolve_path_from_root(path);
+    let img = image::open(&resolved).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
 fn push_image_file_to_pixels(path: &Path, pixels: &Pixels) {
-    if let Ok(img) = image::open(path) {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        pixels.set(w, h, rgba.into_raw());
+    if let Some((w, h, raw)) = read_rgba_off_thread(path) {
+        pixels.set(w, h, raw);
     }
 }

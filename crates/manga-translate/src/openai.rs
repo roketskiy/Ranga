@@ -1,5 +1,6 @@
 //! OpenAI ChatCompletions (`/v1/chat/completions`) client shared by local and remote backends.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -7,6 +8,8 @@ use serde::Serialize;
 
 use crate::TranslateError;
 use crate::prompt::ChatMessage;
+
+static DIRECT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 /// Sampling parameters for `/v1/chat/completions`.
 #[derive(Clone, Debug)]
@@ -47,7 +50,18 @@ struct ChatChoiceMessage {
     content: Option<String>,
 }
 
-/// Calls an OpenAI-compatible `/chat/completions` endpoint and returns the assistant content.
+/// Builds a reusable HTTP agent with optional proxy settings for Keep-Alive pooling.
+pub fn build_http_agent(proxy_url: Option<&str>) -> Result<ureq::Agent, TranslateError> {
+    let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120)));
+    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        let proxy = ureq::Proxy::new(proxy_str)
+            .map_err(|err| TranslateError::Http(format!("Invalid proxy {proxy_str}: {err}")))?;
+        builder = builder.proxy(Some(proxy));
+    }
+    Ok(builder.build().into())
+}
+
+/// Calls an OpenAI-compatible `/chat/completions` endpoint using a shared or direct HTTP agent.
 pub fn chat_completions(
     base_url: &str,
     api_key: &str,
@@ -56,20 +70,34 @@ pub fn chat_completions(
     params: &ChatCompletionParams,
     proxy_url: Option<&str>,
 ) -> Result<String, TranslateError> {
+    if proxy_url.is_none_or(|s| s.trim().is_empty()) {
+        let agent = DIRECT_AGENT.get_or_init(|| {
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(120)))
+                .build()
+                .into()
+        });
+        return chat_completions_with_agent(agent, base_url, api_key, model, messages, params);
+    }
+    let agent = build_http_agent(proxy_url)?;
+    chat_completions_with_agent(&agent, base_url, api_key, model, messages, params)
+}
+
+/// Calls an OpenAI-compatible `/chat/completions` endpoint reusing `agent` for HTTP Keep-Alive.
+pub fn chat_completions_with_agent(
+    agent: &ureq::Agent,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ChatMessage],
+    params: &ChatCompletionParams,
+) -> Result<String, TranslateError> {
     let trimmed = base_url.trim_end_matches('/');
     let url = if trimmed.ends_with("/chat/completions") {
         trimmed.to_string()
     } else {
         format!("{trimmed}/chat/completions")
     };
-
-    let mut builder = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120)));
-    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = ureq::Proxy::new(proxy_str)
-            .map_err(|err| TranslateError::Http(format!("Invalid proxy {proxy_str}: {err}")))?;
-        builder = builder.proxy(Some(proxy));
-    }
-    let agent: ureq::Agent = builder.build().into();
 
     let payload = ChatRequest {
         model,

@@ -1,8 +1,51 @@
 //! Core data structures for manga pages, speech bubbles, text lines, and configuration.
 
+use std::path::Path;
 use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
+
+/// Resolves the Ranga workspace or portable bundle root directory.
+///
+/// Checks the current working directory first, then walks up from the running executable so
+/// launching `target/release/manga-ui.exe` from File Explorer finds `models/runtime` and `artifacts/`.
+#[must_use]
+pub fn resolve_project_root() -> PathBuf {
+    let has_bundle = |dir: &Path| {
+        dir.join("models").join("runtime").is_dir()
+            || dir.join("models").join("Hy-MT3-1.8B-Q8_0.gguf").is_file()
+    };
+    if let Ok(cwd) = std::env::current_dir()
+        && has_bundle(&cwd)
+    {
+        return cwd;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            if has_bundle(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+        if let Some(dir) = exe.parent() {
+            return dir.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Resolves a potentially relative path against the active workspace/bundle root when missing in CWD.
+#[must_use]
+pub fn resolve_path_from_root(path: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    let candidate = resolve_project_root().join(path);
+    if candidate.exists() {
+        candidate
+    } else {
+        path.to_path_buf()
+    }
+}
 
 /// A 2D point in image pixel coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -251,7 +294,9 @@ impl Default for TranslationBackend {
     fn default() -> Self {
         Self::LocalHyMt3 {
             server_url: "http://127.0.0.1:8089/v1".to_string(),
-            model_path: PathBuf::from("models/Hy-MT3-1.8B-Q8_0.gguf"),
+            model_path: resolve_project_root()
+                .join("models")
+                .join("Hy-MT3-1.8B-Q8_0.gguf"),
             llama_server_path: None,
             temperature: 0.7,
             top_p: 0.6,
@@ -307,9 +352,10 @@ fn default_font_scale() -> f32 {
 
 impl Default for PipelineConfig {
     fn default() -> Self {
+        let root = resolve_project_root();
         Self {
-            models_dir: PathBuf::from("models"),
-            work_dir: PathBuf::from("artifacts/work"),
+            models_dir: root.join("models"),
+            work_dir: root.join("artifacts").join("work"),
             proxy_url: Some("http://127.0.0.1:7897".to_string()),
             font_path: None,
             target_language: "中文".to_string(),

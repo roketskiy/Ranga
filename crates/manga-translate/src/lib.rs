@@ -7,6 +7,9 @@ pub mod openai;
 pub mod prompt;
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use manga_core::GlossaryEntry;
 use manga_core::PageDocument;
@@ -15,7 +18,9 @@ use thiserror::Error;
 
 pub use llama_server::LlamaServerGuard;
 pub use openai::ChatCompletionParams;
+pub use openai::build_http_agent;
 pub use openai::chat_completions;
+pub use openai::chat_completions_with_agent;
 
 /// Errors produced by local or remote translation engines.
 #[derive(Debug, Error)]
@@ -77,7 +82,7 @@ pub fn translate_page(
                 top_p: Some(*top_p),
                 top_k: Some(*top_k),
                 repetition_penalty: Some(*repetition_penalty),
-                max_tokens: 4096,
+                max_tokens: 384,
             },
             None,
         ),
@@ -110,6 +115,7 @@ pub fn translate_page(
 
     let is_local_hymt3 = matches!(backend, TranslationBackend::LocalHyMt3 { .. });
     let mut summary_lines = Vec::new();
+    let agent = build_http_agent(use_proxy)?;
 
     if is_local_hymt3 {
         let mut ctx_lines: Vec<String> = prev_page_context
@@ -122,32 +128,61 @@ pub fn translate_page(
         if ctx_lines.len() > 4 {
             ctx_lines = ctx_lines.split_off(ctx_lines.len() - 4);
         }
+        // Keep one shared page prefix across all bubbles on the page so llama-server reuses KV cache across concurrent slots.
+        let page_ctx = if ctx_lines.is_empty() {
+            None
+        } else {
+            Some(ctx_lines.join("\n"))
+        };
+        let sources: Vec<String> = order_ids
+            .iter()
+            .map(|(bubble_idx, _)| page.bubbles[*bubble_idx].source_ja.trim().to_string())
+            .collect();
+        let workers = sources.len().min(4);
+        let next_idx = AtomicUsize::new(0);
+        let outputs: Mutex<Vec<Option<Result<String, TranslateError>>>> =
+            Mutex::new((0..sources.len()).map(|_| None).collect());
 
-        for (bubble_idx, _) in order_ids {
-            let single_src = page.bubbles[bubble_idx].source_ja.trim().to_string();
-            let rolling_ctx = if ctx_lines.is_empty() {
-                None
-            } else {
-                Some(ctx_lines.join("\n"))
-            };
-            let translated = translate_single_with_retry(
-                &endpoint,
-                &api_key,
-                &model,
-                &single_src,
-                glossary,
-                rolling_ctx.as_deref(),
-                target_language,
-                true,
-                &params,
-                use_proxy,
-            )?;
-            if !translated.is_empty() {
-                ctx_lines.push(translated.clone());
-                if ctx_lines.len() > 4 {
-                    ctx_lines.remove(0);
-                }
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= sources.len() {
+                            break;
+                        }
+                        let item_ctx = if sources[i].chars().count() >= 5 {
+                            page_ctx.as_deref()
+                        } else {
+                            None
+                        };
+                        let res = translate_single_with_retry(
+                            &agent,
+                            &endpoint,
+                            &api_key,
+                            &model,
+                            &sources[i],
+                            glossary,
+                            item_ctx,
+                            target_language,
+                            true,
+                            &params,
+                        );
+                        if let Ok(mut guard) = outputs.lock() {
+                            guard[i] = Some(res);
+                        }
+                    }
+                });
             }
+        });
+
+        let results = outputs
+            .into_inner()
+            .map_err(|_| TranslateError::Server("translation worker mutex poisoned".to_string()))?;
+        for ((bubble_idx, _), maybe_res) in order_ids.into_iter().zip(results) {
+            let translated = maybe_res.ok_or_else(|| {
+                TranslateError::Server("missing translation result".to_string())
+            })??;
             summary_lines.push(translated.clone());
             page.bubbles[bubble_idx].translated_zh = translated;
         }
@@ -159,7 +194,8 @@ pub fn translate_page(
             target_language,
             false,
         )?;
-        let raw_reply = chat_completions(&endpoint, &api_key, &model, &messages, &params, use_proxy)?;
+        let raw_reply =
+            chat_completions_with_agent(&agent, &endpoint, &api_key, &model, &messages, &params)?;
         let parsed = parse_json_translations(&raw_reply).unwrap_or_default();
 
         for (bubble_idx, key) in order_ids {
@@ -171,6 +207,7 @@ pub fn translate_page(
             let translated = match candidate {
                 Some(val) if !needs_kana_retry(&single_src, &val) => val,
                 _ => translate_single_with_retry(
+                    &agent,
                     &endpoint,
                     &api_key,
                     &model,
@@ -180,7 +217,6 @@ pub fn translate_page(
                     target_language,
                     false,
                     &params,
-                    use_proxy,
                 )?,
             };
             summary_lines.push(translated.clone());
@@ -193,6 +229,7 @@ pub fn translate_page(
 
 #[allow(clippy::too_many_arguments)]
 fn translate_single_with_retry(
+    agent: &ureq::Agent,
     endpoint: &str,
     api_key: &str,
     model: &str,
@@ -202,23 +239,27 @@ fn translate_single_with_retry(
     target_language: &str,
     is_local_hymt3: bool,
     params: &ChatCompletionParams,
-    proxy_url: Option<&str>,
 ) -> Result<String, TranslateError> {
     let msgs = prompt::build_single_messages(source_text, glossary, context, target_language, is_local_hymt3);
-    let first = chat_completions(endpoint, api_key, model, &msgs, params, proxy_url)?
+    let first = chat_completions_with_agent(agent, endpoint, api_key, model, &msgs, params)?
         .trim()
         .to_string();
-    if !needs_kana_retry(source_text, &first) {
+    let echoed_context = context.is_some()
+        && (first.chars().count() > source_text.chars().count() * 4 + 12
+            || first.lines().count() > source_text.lines().count() * 2 + 1);
+    if !needs_kana_retry(source_text, &first) && !echoed_context {
         return Ok(first);
     }
 
     let retry_msgs = prompt::build_single_messages(source_text, glossary, None, target_language, is_local_hymt3);
     let mut retry_params = params.clone();
     retry_params.temperature = retry_params.temperature.min(0.2);
-    let second = chat_completions(endpoint, api_key, model, &retry_msgs, &retry_params, proxy_url)?
+    let second = chat_completions_with_agent(agent, endpoint, api_key, model, &retry_msgs, &retry_params)?
         .trim()
         .to_string();
-    if needs_kana_retry(source_text, &second) && !first.is_empty() {
+    if (needs_kana_retry(source_text, &second) && !first.is_empty() && !echoed_context)
+        || second.is_empty()
+    {
         Ok(first)
     } else {
         Ok(second)

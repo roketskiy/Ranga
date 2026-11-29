@@ -23,11 +23,13 @@ pub use bubble::BubbleMask;
 pub use bubble::BubbleSessions;
 pub use bubble::detect_and_segment_bubbles;
 pub use bubble::detect_and_segment_with_sessions;
+pub use inpaint::InpaintSession;
 pub use inpaint::inpaint_page;
 pub use inpaint::inpaint_page_with_session;
 pub use ocr::OcrSessions;
 pub use ocr::recognize_page_ocr;
 pub use ocr::recognize_page_ocr_with_sessions;
+pub use ocr::recognize_pages_ocr_with_sessions;
 pub use overlay::render_detection_overlay;
 pub use runtime::ModelPaths;
 pub use runtime::build_session;
@@ -35,6 +37,28 @@ pub use runtime::ensure_models;
 pub use runtime::init_ort_env;
 pub use text_loc::locate_text_lines;
 pub use text_loc::locate_text_lines_with_session;
+
+/// Fits `(width, height)` inside `max_side` and `max_pixels`, keeping small sizes at `1:1`.
+pub(crate) fn fit_dimensions(
+    width: u32,
+    height: u32,
+    max_side: u32,
+    max_pixels: u64,
+) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let area = u64::from(width) * u64::from(height);
+    if width <= max_side && height <= max_side && area <= max_pixels {
+        return (width, height);
+    }
+    let side_scale = f64::from(max_side) / f64::from(width.max(height));
+    let area_scale = (max_pixels as f64 / area as f64).sqrt();
+    let scale = side_scale.min(area_scale).min(1.0);
+    let out_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_side);
+    let out_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_side);
+    (out_w, out_h)
+}
 
 #[derive(Serialize, Deserialize)]
 struct MaskMeta {
@@ -160,6 +184,8 @@ pub enum VisionError {
     Download(String),
     #[error("ONNX runtime library not found: {0}")]
     RuntimeNotFound(String),
+    #[error("ONNX execution provider: {0}")]
+    Provider(String),
     #[error("Invalid tensor shape: {0}")]
     Shape(String),
 }

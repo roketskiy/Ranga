@@ -256,12 +256,16 @@ fn run_rtdetr_detector(
     let resized = image::imageops::resize(rgb, 640, 640, FilterType::Triangle);
 
     let mut input_tensor = Array4::<f32>::zeros((1, 3, 640, 640));
-    for y in 0..640usize {
-        for x in 0..640usize {
-            let p = resized.get_pixel(x as u32, y as u32);
-            input_tensor[[0, 0, y, x]] = f32::from(p[0]) / 255.0;
-            input_tensor[[0, 1, y, x]] = f32::from(p[1]) / 255.0;
-            input_tensor[[0, 2, y, x]] = f32::from(p[2]) / 255.0;
+    let plane_len = 640 * 640;
+    let inv255 = 1.0f32 / 255.0;
+    if let Some(dst) = input_tensor.as_slice_mut() {
+        let (p0, rest) = dst.split_at_mut(plane_len);
+        let (p1, p2) = rest.split_at_mut(plane_len);
+        let raw = resized.as_raw();
+        for (i, &[r, g, b]) in raw.as_chunks::<3>().0.iter().enumerate() {
+            p0[i] = f32::from(r) * inv255;
+            p1[i] = f32::from(g) * inv255;
+            p2[i] = f32::from(b) * inv255;
         }
     }
     let orig_sizes = Array2::<i64>::from_shape_vec((1, 2), vec![i64::from(img_w), i64::from(img_h)])
@@ -317,14 +321,24 @@ fn run_yolo_bubble_seg(
 
     let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Triangle);
     let mut input = Array4::<f32>::from_elem((1, 3, INPUT_SIDE as usize, INPUT_SIDE as usize), 114.0 / 255.0);
-    for y in 0..new_h {
-        for x in 0..new_w {
-            let p = resized.get_pixel(x, y);
-            let iy = (y + pad_y) as usize;
-            let ix = (x + pad_x) as usize;
-            input[[0, 0, iy, ix]] = f32::from(p[0]) / 255.0;
-            input[[0, 1, iy, ix]] = f32::from(p[1]) / 255.0;
-            input[[0, 2, iy, ix]] = f32::from(p[2]) / 255.0;
+    let side = INPUT_SIDE as usize;
+    let plane_len = side * side;
+    let inv255 = 1.0f32 / 255.0;
+    if let Some(dst) = input.as_slice_mut() {
+        let (p0, rest) = dst.split_at_mut(plane_len);
+        let (p1, p2) = rest.split_at_mut(plane_len);
+        let raw = resized.as_raw();
+        let src_stride = new_w as usize * 3;
+        let px_off = pad_x as usize;
+        let py_off = pad_y as usize;
+        for y in 0..new_h as usize {
+            let src_row = &raw[y * src_stride..(y + 1) * src_stride];
+            let dst_off = (y + py_off) * side + px_off;
+            for (x, &[r, g, b]) in src_row.as_chunks::<3>().0.iter().enumerate() {
+                p0[dst_off + x] = f32::from(r) * inv255;
+                p1[dst_off + x] = f32::from(g) * inv255;
+                p2[dst_off + x] = f32::from(b) * inv255;
+            }
         }
     }
 
@@ -401,8 +415,7 @@ fn run_yolo_bubble_seg(
                 for (k, coeff) in cand.coeffs.iter().enumerate() {
                     sum += *coeff * proto[[0, k, proto_y, proto_x]];
                 }
-                let prob = 1.0 / (1.0 + (-sum).exp());
-                if prob > 0.5 {
+                if sum > 0.0 {
                     data[(ly * mw + lx) as usize] = 1;
                 }
             }

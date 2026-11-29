@@ -1,13 +1,21 @@
 //! Stage 4: Dual-mode text removal (clean interior solid fill + LaMa neural inpainting).
 
+use std::path::Path;
+
 use image::DynamicImage;
+use image::GrayImage;
 use image::Rgb;
 use image::RgbImage;
+use image::imageops::FilterType;
+use manga_core::BubbleKind;
 use manga_core::BubbleRegion;
 use manga_core::InpaintMode;
+use manga_core::Rect;
 use ndarray::Array4;
 use ort::environment::Environment;
+use ort::session::Session;
 use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use crate::PageMaskSet;
 use crate::VisionError;
@@ -24,27 +32,67 @@ pub fn inpaint_page(
     enable_lama: bool,
     lama_pad: i32,
 ) -> Result<RgbImage, VisionError> {
-    let mut lama_session = if enable_lama && models.lama_inpaint.is_file() {
-        Some(build_session(env, &models.lama_inpaint)?)
-    } else {
-        None
-    };
-    inpaint_page_with_session(lama_session.as_mut(), image, regions, masks, lama_pad)
+    InpaintSession::new(env, models, enable_lama).inpaint_page(image, regions, masks, lama_pad)
+}
+
+/// Reuses a LaMa session across pages, loading it only when a region needs neural inpainting.
+pub struct InpaintSession<'a> {
+    env: &'a Environment,
+    model_path: Option<&'a Path>,
+    lama: Option<Session>,
+}
+
+impl<'a> InpaintSession<'a> {
+    /// Records the available model path without starting ONNX.
+    pub fn new(env: &'a Environment, models: &'a ModelPaths, enable_lama: bool) -> Self {
+        Self {
+            env,
+            model_path: (enable_lama && models.lama_inpaint.is_file())
+                .then_some(models.lama_inpaint.as_path()),
+            lama: None,
+        }
+    }
+
+    /// Loads LaMa early when it is enabled, allowing callers to overlap loading with OCR.
+    pub fn preload(&mut self) -> Result<(), VisionError> {
+        if self.lama.is_none()
+            && let Some(path) = self.model_path
+        {
+            self.lama = Some(build_session(self.env, path)?);
+        }
+        Ok(())
+    }
+
+    /// Removes detected text, preserving textured regions for LaMa.
+    pub fn inpaint_page(
+        &mut self,
+        image: &DynamicImage,
+        regions: &[BubbleRegion],
+        masks: &PageMaskSet,
+        lama_pad: i32,
+    ) -> Result<RgbImage, VisionError> {
+        if regions.iter().any(|region| {
+            !region.lines.is_empty() && matches!(region.inpaint_mode, InpaintMode::LamaInpaint)
+        }) {
+            self.preload()?;
+        }
+        inpaint_page_with_session(self.lama.as_mut(), image, regions, masks, lama_pad)
+    }
 }
 
 /// Removes detected Japanese text using an optional preloaded LaMa session.
 pub fn inpaint_page_with_session(
-    lama_session: Option<&mut ort::session::Session>,
+    lama_session: Option<&mut Session>,
     image: &DynamicImage,
     regions: &[BubbleRegion],
     masks: &PageMaskSet,
     lama_pad: i32,
 ) -> Result<RgbImage, VisionError> {
     let mut canvas = image.to_rgb8();
-    let (img_w, img_h) = canvas.dimensions();
+    let lama_pad = lama_pad.max(1) as f32;
 
     let mut lama_regions: Vec<&BubbleRegion> = Vec::new();
-    for region in regions {
+    for region in regions.iter().filter(|r| !r.lines.is_empty()) {
         match region.inpaint_mode {
             InpaintMode::BubbleSolidFill { rgba } => {
                 paint_solid_bubble(&mut canvas, region, masks.bubble_masks.get(&region.id), rgba);
@@ -55,20 +103,10 @@ pub fn inpaint_page_with_session(
         }
     }
 
-    if !lama_regions.is_empty()
-        && let Some(session) = lama_session
+    if let Some(session) = lama_session
+        && !lama_regions.is_empty()
     {
-        for region in lama_regions {
-            run_lama_crop(
-                session,
-                &mut canvas,
-                region,
-                masks.bubble_masks.get(&region.id),
-                img_w,
-                img_h,
-                lama_pad,
-            )?;
-        }
+        run_lama_regions(session, &mut canvas, &lama_regions, masks, lama_pad)?;
     } else {
         for region in lama_regions {
             paint_solid_bubble(
@@ -81,6 +119,15 @@ pub fn inpaint_page_with_session(
     }
 
     Ok(canvas)
+}
+
+fn padded_bounds(rect: Rect, pad: f32, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    (
+        ((rect.x - pad).floor() as u32).min(width),
+        ((rect.y - pad).floor() as u32).min(height),
+        ((rect.right() + pad).ceil() as u32).min(width),
+        ((rect.bottom() + pad).ceil() as u32).min(height),
+    )
 }
 
 fn paint_solid_bubble(
@@ -129,74 +176,262 @@ fn paint_solid_bubble(
     }
 }
 
-fn run_lama_crop(
-    session: &mut ort::session::Session,
+const LAMA_MAX_SIDE: u32 = 1536;
+const LAMA_MAX_PIXELS: u64 = 1_300_000;
+const LAMA_CONTEXT_PAD: f32 = 48.0;
+
+fn run_lama_regions(
+    session: &mut Session,
     canvas: &mut RgbImage,
+    regions: &[&BubbleRegion],
+    masks: &PageMaskSet,
+    lama_pad: f32,
+) -> Result<(), VisionError> {
+    let (img_w, img_h) = canvas.dimensions();
+    if img_w == 0 || img_h == 0 || regions.is_empty() {
+        return Ok(());
+    }
+
+    struct LamaGroup<'a> {
+        roi: (u32, u32, u32, u32),
+        regions: Vec<&'a BubbleRegion>,
+    }
+
+    let mut groups: Vec<LamaGroup<'_>> = Vec::new();
+    for &region in regions {
+        let Some(roi) = region_lama_bounds(region, lama_pad, img_w, img_h) else {
+            continue;
+        };
+        if let Some(last) = groups.last_mut() {
+            let ux0 = last.roi.0.min(roi.0);
+            let uy0 = last.roi.1.min(roi.1);
+            let ux1 = last.roi.2.max(roi.2);
+            let uy1 = last.roi.3.max(roi.3);
+            let uw = ux1 - ux0;
+            let uh = uy1 - uy0;
+            if uw <= LAMA_MAX_SIDE
+                && uh <= LAMA_MAX_SIDE
+                && u64::from(uw) * u64::from(uh) <= LAMA_MAX_PIXELS
+            {
+                last.roi = (ux0, uy0, ux1, uy1);
+                last.regions.push(region);
+                continue;
+            }
+        }
+        groups.push(LamaGroup {
+            roi,
+            regions: vec![region],
+        });
+    }
+
+    for group in groups {
+        run_lama_roi(session, canvas, &group.regions, group.roi, masks, lama_pad)?;
+    }
+
+    Ok(())
+}
+
+fn region_lama_bounds(
     region: &BubbleRegion,
-    bubble_mask: Option<&crate::BubbleMask>,
+    lama_pad: f32,
     img_w: u32,
     img_h: u32,
-    lama_pad: i32,
-) -> Result<(), VisionError> {
-    let context_pad = 48i32;
-    let x0 = (region.bbox.x.floor() as i32 - context_pad).max(0) as u32;
-    let y0 = (region.bbox.y.floor() as i32 - context_pad).max(0) as u32;
-    let x1 = (region.bbox.right().ceil() as i32 + context_pad).min(img_w as i32) as u32;
-    let y1 = (region.bbox.bottom().ceil() as i32 + context_pad).min(img_h as i32) as u32;
-    let crop_w = x1.saturating_sub(x0).max(8);
-    let crop_h = y1.saturating_sub(y0).max(8);
+) -> Option<(u32, u32, u32, u32)> {
+    let margin = lama_pad + LAMA_CONTEXT_PAD;
+    let mut union: Option<(u32, u32, u32, u32)> = None;
+    for line in &region.lines {
+        let (x0, y0, x1, y1) = padded_bounds(line.bbox, margin, img_w, img_h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        union = Some(match union {
+            Some((ux0, uy0, ux1, uy1)) => (ux0.min(x0), uy0.min(y0), ux1.max(x1), uy1.max(y1)),
+            None => (x0, y0, x1, y1),
+        });
+    }
+    union
+}
 
-    // LaMa FFC downsamples 3x, so dimensions must be multiples of 8.
-    let pad_w = crop_w.div_ceil(8) * 8;
-    let pad_h = crop_h.div_ceil(8) * 8;
+fn run_lama_roi(
+    session: &mut Session,
+    canvas: &mut RgbImage,
+    regions: &[&BubbleRegion],
+    roi: (u32, u32, u32, u32),
+    masks: &PageMaskSet,
+    lama_pad: f32,
+) -> Result<(), VisionError> {
+    let (img_w, img_h) = canvas.dimensions();
+    let (x0, y0, x1, y1) = roi;
+    let crop_w = x1.saturating_sub(x0);
+    let crop_h = y1.saturating_sub(y0);
+    if crop_w == 0 || crop_h == 0 {
+        return Ok(());
+    }
+
+    let mut native_mask = vec![0u8; (crop_w as usize) * (crop_h as usize)];
+    let mut has_masked_pixels = false;
+    for region in regions {
+        let bubble_mask = masks.bubble_masks.get(&region.id);
+        for line in &region.lines {
+            let (left, top, right, bottom) = padded_bounds(line.bbox, lama_pad, img_w, img_h);
+            for y in top.max(y0)..bottom.min(y1) {
+                let row_off = (y - y0) as usize * crop_w as usize;
+                for x in left.max(x0)..right.min(x1) {
+                    if region.kind == BubbleKind::Speech
+                        && let Some(m) = bubble_mask
+                        && !m.contains(x, y)
+                    {
+                        continue;
+                    }
+                    native_mask[row_off + (x - x0) as usize] = 255;
+                    has_masked_pixels = true;
+                }
+            }
+        }
+    }
+    if !has_masked_pixels {
+        return Ok(());
+    }
+
+    let (in_w, in_h) = crate::fit_dimensions(crop_w, crop_h, LAMA_MAX_SIDE, LAMA_MAX_PIXELS);
+    let downscaled = in_w < crop_w || in_h < crop_h;
+    let pad_w = in_w.div_ceil(32).max(1) * 32;
+    let pad_h = in_h.div_ceil(32).max(1) * 32;
 
     let mut img_tensor = Array4::<f32>::zeros((1, 3, pad_h as usize, pad_w as usize));
     let mut mask_tensor = Array4::<f32>::zeros((1, 1, pad_h as usize, pad_w as usize));
 
-    for py in 0..pad_h {
-        let sy = (y0 + py.min(crop_h - 1)).min(img_h - 1);
-        for px in 0..pad_w {
-            let sx = (x0 + px.min(crop_w - 1)).min(img_w - 1);
-            let Rgb([r, g, b]) = *canvas.get_pixel(sx, sy);
-            img_tensor[[0, 0, py as usize, px as usize]] = f32::from(r) / 255.0;
-            img_tensor[[0, 1, py as usize, px as usize]] = f32::from(g) / 255.0;
-            img_tensor[[0, 2, py as usize, px as usize]] = f32::from(b) / 255.0;
+    let resized_rgb_buf;
+    let (src_raw, src_stride, src_x0, src_y0, src_w, src_h) = if downscaled {
+        let sub = image::imageops::crop_imm(canvas, x0, y0, crop_w, crop_h).to_image();
+        resized_rgb_buf = image::imageops::resize(&sub, in_w, in_h, FilterType::Triangle);
+        (
+            resized_rgb_buf.as_raw().as_slice(),
+            in_w as usize * 3,
+            0u32,
+            0u32,
+            in_w,
+            in_h,
+        )
+    } else {
+        (
+            canvas.as_raw().as_slice(),
+            img_w as usize * 3,
+            x0,
+            y0,
+            img_w,
+            img_h,
+        )
+    };
+
+    let dst_w = pad_w as usize;
+    let plane_len = pad_h as usize * dst_w;
+    let inv255 = 1.0f32 / 255.0;
+    if let Some(dst) = img_tensor.as_slice_mut() {
+        let (p0, rest) = dst.split_at_mut(plane_len);
+        let (p1, p2) = rest.split_at_mut(plane_len);
+        for py in 0..pad_h {
+            let sy = (src_y0 + py.min(in_h - 1)).min(src_h - 1) as usize;
+            let src_row = &src_raw[sy * src_stride..];
+            let dst_off = py as usize * dst_w;
+            for px in 0..pad_w {
+                let sx = (src_x0 + px.min(in_w - 1)).min(src_w - 1) as usize;
+                let s = sx * 3;
+                p0[dst_off + px as usize] = f32::from(src_row[s]) * inv255;
+                p1[dst_off + px as usize] = f32::from(src_row[s + 1]) * inv255;
+                p2[dst_off + px as usize] = f32::from(src_row[s + 2]) * inv255;
+            }
         }
     }
 
-    let line_pad = lama_pad.max(1) as f32;
-    for line in &region.lines {
-        let lx0 = ((line.bbox.x - line_pad).floor() as i32 - x0 as i32).max(0) as u32;
-        let ly0 = ((line.bbox.y - line_pad).floor() as i32 - y0 as i32).max(0) as u32;
-        let lx1 = ((line.bbox.right() + line_pad).ceil() as i32 - x0 as i32).min(crop_w as i32) as u32;
-        let ly1 = ((line.bbox.bottom() + line_pad).ceil() as i32 - y0 as i32).min(crop_h as i32) as u32;
-        for py in ly0..ly1 {
-            for px in lx0..lx1 {
-                if region.kind == manga_core::BubbleKind::Speech
-                    && let Some(m) = bubble_mask
-                    && !m.contains(x0 + px, y0 + py)
-                {
-                    continue;
+    if let Some(mask_raw) = mask_tensor.as_slice_mut() {
+        if downscaled {
+            let mask_img = GrayImage::from_raw(crop_w, crop_h, native_mask.clone())
+                .ok_or_else(|| VisionError::Shape("LaMa mask buffer size mismatch".to_string()))?;
+            let resized_mask = image::imageops::resize(&mask_img, in_w, in_h, FilterType::Triangle);
+            let m_src = resized_mask.as_raw();
+            for py in 0..in_h as usize {
+                let src_row = &m_src[py * in_w as usize..(py + 1) * in_w as usize];
+                let dst_row = &mut mask_raw[py * dst_w..py * dst_w + in_w as usize];
+                for (px, &val) in src_row.iter().enumerate() {
+                    if val > 25 {
+                        dst_row[px] = 1.0;
+                    }
                 }
-                mask_tensor[[0, 0, py as usize, px as usize]] = 1.0;
+            }
+        } else {
+            for py in 0..crop_h as usize {
+                let src_row = &native_mask[py * crop_w as usize..(py + 1) * crop_w as usize];
+                let dst_row = &mut mask_raw[py * dst_w..py * dst_w + crop_w as usize];
+                for (px, &val) in src_row.iter().enumerate() {
+                    if val != 0 {
+                        dst_row[px] = 1.0;
+                    }
+                }
             }
         }
     }
 
     let img_val = Tensor::from_array(img_tensor)?;
-    let mask_val = Tensor::from_array(mask_tensor.clone())?;
+    let mask_val = TensorRef::from_array_view(mask_tensor.view())?;
     let outputs = session.run(ort::inputs!["image" => img_val, "mask" => mask_val])?;
     let out = outputs["inpainted"].try_extract_array::<f32>()?;
 
-    for py in 0..crop_h {
-        for px in 0..crop_w {
-            if mask_tensor[[0, 0, py as usize, px as usize]] <= 0.5 {
-                continue;
+    if let Some(out_raw) = out.as_slice() {
+        let out_plane = out.shape()[2] * out.shape()[3];
+        let out_w = out.shape()[3];
+        let (o0, rest) = out_raw.split_at(out_plane);
+        let (o1, o2) = rest.split_at(out_plane);
+        let canvas_stride = img_w as usize * 3;
+        let dst_raw = canvas.as_mut();
+
+        if downscaled {
+            let mut small_out = RgbImage::new(in_w, in_h);
+            let small_raw = small_out.as_mut();
+            for py in 0..in_h as usize {
+                let o_row = py * out_w;
+                let s_row = py * in_w as usize * 3;
+                for px in 0..in_w as usize {
+                    let oi = o_row + px;
+                    let si = s_row + px * 3;
+                    small_raw[si] = (o0[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    small_raw[si + 1] = (o1[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    small_raw[si + 2] = (o2[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
             }
-            let r = (out[[0, 0, py as usize, px as usize]].clamp(0.0, 1.0) * 255.0).round() as u8;
-            let g = (out[[0, 1, py as usize, px as usize]].clamp(0.0, 1.0) * 255.0).round() as u8;
-            let b = (out[[0, 2, py as usize, px as usize]].clamp(0.0, 1.0) * 255.0).round() as u8;
-            canvas.put_pixel(x0 + px, y0 + py, Rgb([r, g, b]));
+            let full_out = image::imageops::resize(&small_out, crop_w, crop_h, FilterType::Triangle);
+            let full_raw = full_out.as_raw();
+            for py in 0..crop_h as usize {
+                let m_row = &native_mask[py * crop_w as usize..];
+                let f_row = py * crop_w as usize * 3;
+                let c_row = (y0 as usize + py) * canvas_stride;
+                for (px, &m_val) in m_row[..crop_w as usize].iter().enumerate() {
+                    if m_val == 0 {
+                        continue;
+                    }
+                    let fi = f_row + px * 3;
+                    let ci = c_row + (x0 as usize + px) * 3;
+                    dst_raw[ci] = full_raw[fi];
+                    dst_raw[ci + 1] = full_raw[fi + 1];
+                    dst_raw[ci + 2] = full_raw[fi + 2];
+                }
+            }
+        } else {
+            for py in 0..crop_h as usize {
+                let m_row = &native_mask[py * crop_w as usize..];
+                let o_row = py * out_w;
+                let c_row = (y0 as usize + py) * canvas_stride;
+                for (px, &m_val) in m_row[..crop_w as usize].iter().enumerate() {
+                    if m_val == 0 {
+                        continue;
+                    }
+                    let oi = o_row + px;
+                    let ci = c_row + (x0 as usize + px) * 3;
+                    dst_raw[ci] = (o0[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst_raw[ci + 1] = (o1[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst_raw[ci + 2] = (o2[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -37,6 +38,8 @@ pub enum PipelineError {
     Image(#[from] image::ImageError),
     #[error("Pipeline cancelled")]
     Cancelled,
+    #[error("OCR worker panicked")]
+    OcrWorkerPanicked,
 }
 
 /// Live preview payload emitted to the Rune UI after each completed page stage.
@@ -235,141 +238,306 @@ where
     let font = TypesetFont::load(config.font_path.as_deref())?;
     let stage_dir = ensure_stage_dir(&config)?;
 
-    // Pass 1: Vision stages in an explicit scope so ONNX sessions drop before LLM Pass 2.
-    {
-        let mut bubble_sessions =
-            manga_vision::BubbleSessions::load(&ort_env, &models, config.use_yolo_bubble_seg)?;
-        let mut text_det_session = manga_vision::build_session(&ort_env, &models.ppocr_det)?;
-        let mut ocr_sessions = manga_vision::OcrSessions::load(&ort_env, &models)?;
-        let mut lama_session = if config.enable_lama_inpainting && models.lama_inpaint.is_file() {
-            Some(manga_vision::build_session(&ort_env, &models.lama_inpaint)?)
-        } else {
-            None
-        };
+    // Pass 1: Vision stages run in VRAM-isolated sub-passes so models do not crowd 6 GB WDDM VRAM,
+    // while keeping retained images bounded so 16 GB hosts never swap to disk.
+    const MAX_INPAINT_CACHE_BYTES: usize = 512 * 1024 * 1024;
+    let mut page_masks: Vec<PageMaskSet> = Vec::with_capacity(total_pages);
+    let mut inpainted_cache: Vec<Option<image::RgbImage>> = Vec::with_capacity(total_pages);
+    let mut cached_inpaint_bytes = 0usize;
 
-        for (idx, page) in project.pages.iter_mut().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(PipelineError::Cancelled);
-            }
-            let img = image::open(&page.source_image_path)?;
-
-            // Stage 1: Bubble recognition + segmentation
-            let (mut regions, masks) = manga_vision::detect_and_segment_with_sessions(
-                &mut bubble_sessions,
-                &img,
-                config.bubble_score_thresh,
-            )?;
-            let masks_dir = stage_dir.join(format!("masks_page_{idx:04}"));
-            masks.save_to_dir(&masks_dir)?;
-            page.masks_dir = Some(masks_dir);
-            page.bubbles = regions.clone();
-            page.stage = PageStage::BubblesDetected;
-            let overlay1 = manga_vision::render_detection_overlay(&img, &page.bubbles);
-            let overlay_path = stage_dir.join(format!("page_{idx:04}_overlay.png"));
-            overlay1.save(&overlay_path)?;
-            page.overlay_image_path = Some(overlay_path.clone());
-            emit_with_preview(idx, total_pages, page, overlay1, &mut on_progress);
-
-            // Stage 2: Dedicated fine-grained text location
-            manga_vision::locate_text_lines_with_session(
-                &mut text_det_session,
-                &img,
-                &mut regions,
-                &masks,
-                config.text_det_thresh,
-                config.furigana_width_ratio,
-            )?;
-            page.bubbles = regions.clone();
-            page.stage = PageStage::TextLocated;
-            let overlay2 = manga_vision::render_detection_overlay(&img, &page.bubbles);
-            overlay2.save(&overlay_path)?;
-            emit_with_preview(idx, total_pages, page, overlay2, &mut on_progress);
-
-            // Stage 3: PP-OCRv5 Japanese recognition
-            manga_vision::recognize_page_ocr_with_sessions(&mut ocr_sessions, &img, &mut regions)?;
-            page.bubbles = regions;
-            page.stage = PageStage::OcrDone;
-            on_progress(ProgressEvent {
-                page_index: idx,
-                total_pages,
-                stage: PageStage::OcrDone,
-                page_snapshot: page.clone(),
-                preview_rgba: None,
-            });
-
-            // Stage 4: Inpainting / clean text removal
-            let inpainted_rgb = manga_vision::inpaint_page_with_session(
-                lama_session.as_mut(),
-                &img,
-                &page.bubbles,
-                &masks,
-                config.lama_mask_pad,
-            )?;
-            let inpaint_path = stage_dir.join(format!("page_{idx:04}_inpainted.png"));
-            inpainted_rgb.save(&inpaint_path)?;
-            page.inpainted_image_path = Some(inpaint_path);
-            page.stage = PageStage::Inpainted;
-            let inpaint_rgba = DynamicImage::ImageRgb8(inpainted_rgb).to_rgba8();
-            emit_with_preview(idx, total_pages, page, inpaint_rgba, &mut on_progress);
-        }
+    enum DiskWriteJob {
+        Masks {
+            dir: std::path::PathBuf,
+            masks: PageMaskSet,
+        },
+        RgbaPng {
+            path: std::path::PathBuf,
+            img: RgbaImage,
+        },
+        RgbPng {
+            path: std::path::PathBuf,
+            img: image::RgbImage,
+        },
     }
 
-    // Pass 2: Translation + Typesetting (serial per page for clean cross-page context).
-    let _llama_guard = start_local_server_if_needed(&config)?;
-    let mut prev_context = String::new();
+    let (disk_tx, disk_rx) = std::sync::mpsc::sync_channel::<DiskWriteJob>(8);
+    let shared_rx = Arc::new(Mutex::new(disk_rx));
+    let disk_workers: Vec<_> = (0..3)
+        .map(|_| {
+            let rx = Arc::clone(&shared_rx);
+            std::thread::spawn(move || -> Result<(), PipelineError> {
+                loop {
+                    let job = {
+                        let guard = rx
+                            .lock()
+                            .map_err(|_| PipelineError::OcrWorkerPanicked)?;
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(DiskWriteJob::Masks { dir, masks }) => masks.save_to_dir(&dir)?,
+                        Ok(DiskWriteJob::RgbaPng { path, img }) => img.save(&path)?,
+                        Ok(DiskWriteJob::RgbPng { path, img }) => img.save(&path)?,
+                        Err(_) => break,
+                    }
+                }
+                Ok(())
+            })
+        })
+        .collect();
 
-    for (idx, page) in project.pages.iter_mut().enumerate() {
+    let run_res = (|| -> Result<(), PipelineError> {
+        // Sub-pass 1A: Bubble detection/segmentation (dropped before Stage 2 to leave full VRAM for text det).
+        {
+            let mut bubble_sessions =
+                manga_vision::BubbleSessions::load(&ort_env, &models, config.use_yolo_bubble_seg)?;
+
+            for (idx, page) in project.pages.iter_mut().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PipelineError::Cancelled);
+                }
+                let img = image::open(&page.source_image_path)?;
+
+                let (regions, masks) = manga_vision::detect_and_segment_with_sessions(
+                    &mut bubble_sessions,
+                    &img,
+                    config.bubble_score_thresh,
+                )?;
+                let masks_dir = stage_dir.join(format!("masks_page_{idx:04}"));
+                page.masks_dir = Some(masks_dir.clone());
+                page.bubbles = regions;
+                page.stage = PageStage::BubblesDetected;
+                page.overlay_image_path = None;
+                on_progress(ProgressEvent {
+                    page_index: idx,
+                    total_pages,
+                    stage: PageStage::BubblesDetected,
+                    page_snapshot: page.clone(),
+                    preview_rgba: None,
+                });
+
+                disk_tx
+                    .send(DiskWriteJob::Masks {
+                        dir: masks_dir,
+                        masks: masks.clone(),
+                    })
+                    .map_err(|_| PipelineError::OcrWorkerPanicked)?;
+
+                page_masks.push(masks);
+            }
+        }
+
         if cancel.load(Ordering::Relaxed) {
             return Err(PipelineError::Cancelled);
         }
 
-        // Stage 5: Local Hy-MT3-1.8B or Remote OpenAI ChatCompletions translation
-        let summary = manga_translate::translate_page(
-            page,
-            &config.backend,
-            &config.glossary,
-            if prev_context.is_empty() {
-                None
-            } else {
-                Some(prev_context.as_str())
-            },
-            &config.target_language,
-            config.proxy_url.as_deref(),
-        )?;
-        if !summary.is_empty() {
-            prev_context = truncate_context(&summary, 600);
-        }
-        page.stage = PageStage::Translated;
-        on_progress(ProgressEvent {
-            page_index: idx,
-            total_pages,
-            stage: PageStage::Translated,
-            page_snapshot: page.clone(),
-            preview_rgba: None,
-        });
-
-        // Stage 6: Vertical/Horizontal Chinese typesetting & final compositing
-        let base_path = page
-            .inpainted_image_path
-            .as_deref()
-            .unwrap_or(&page.source_image_path);
-        let base_img = image::open(base_path)?;
-        let mut effective_bubbles = page.bubbles.clone();
-        for b in &mut effective_bubbles {
-            if b.font_scale_override.is_none() && (config.default_font_scale - 1.0).abs() > 0.01 {
-                b.font_scale_override = Some(config.default_font_scale);
+        // Sub-pass 1B: Bounded-resolution text localization with `ppocr_det` alone in VRAM.
+        {
+            let mut text_det_session = manga_vision::build_session(&ort_env, &models.ppocr_det)?;
+            for (idx, (page, masks)) in project.pages.iter_mut().zip(&page_masks).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PipelineError::Cancelled);
+                }
+                let img = image::open(&page.source_image_path)?;
+                manga_vision::locate_text_lines_with_session(
+                    &mut text_det_session,
+                    &img,
+                    &mut page.bubbles,
+                    masks,
+                    config.text_det_thresh,
+                    config.furigana_width_ratio,
+                )?;
+                page.stage = PageStage::TextLocated;
+                let overlay2 = manga_vision::render_detection_overlay(&img, &page.bubbles);
+                let overlay_path = stage_dir.join(format!("page_{idx:04}_overlay.png"));
+                page.overlay_image_path = Some(overlay_path.clone());
+                emit_with_preview(idx, total_pages, page, overlay2.clone(), &mut on_progress);
+                disk_tx
+                    .send(DiskWriteJob::RgbaPng {
+                        path: overlay_path,
+                        img: overlay2,
+                    })
+                    .map_err(|_| PipelineError::OcrWorkerPanicked)?;
             }
         }
-        let rendered_rgba = manga_typeset::render_translated_page(
-            &base_img,
-            &effective_bubbles,
-            &font,
-        )?;
-        let rendered_path = stage_dir.join(format!("page_{idx:04}_final.png"));
-        rendered_rgba.save(&rendered_path)?;
-        page.rendered_image_path = Some(rendered_path);
-        page.stage = PageStage::TypesetDone;
-        emit_with_preview(idx, total_pages, page, rendered_rgba, &mut on_progress);
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PipelineError::Cancelled);
+        }
+
+        // Sub-pass 1C: Cross-page width-bucketed PP-OCRv5 recognition (chunks bound high-res RAM).
+        {
+            let mut ocr_sessions = manga_vision::OcrSessions::load(&ort_env, &models)?;
+            const OCR_CHUNK: usize = 8;
+            for chunk_start in (0..total_pages).step_by(OCR_CHUNK) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PipelineError::Cancelled);
+                }
+                let chunk_end = (chunk_start + OCR_CHUNK).min(total_pages);
+                let mut chunk_imgs = Vec::with_capacity(chunk_end - chunk_start);
+                for page in &project.pages[chunk_start..chunk_end] {
+                    chunk_imgs.push(image::open(&page.source_image_path)?);
+                }
+                {
+                    let mut batch: Vec<(&DynamicImage, &mut [manga_core::BubbleRegion])> = chunk_imgs
+                        .iter()
+                        .zip(project.pages[chunk_start..chunk_end].iter_mut())
+                        .map(|(img, page)| (img, page.bubbles.as_mut_slice()))
+                        .collect();
+                    manga_vision::recognize_pages_ocr_with_sessions(&mut ocr_sessions, &mut batch)?;
+                }
+                for (offset, page) in project.pages[chunk_start..chunk_end].iter_mut().enumerate() {
+                    page.stage = PageStage::OcrDone;
+                    on_progress(ProgressEvent {
+                        page_index: chunk_start + offset,
+                        total_pages,
+                        stage: PageStage::OcrDone,
+                        page_snapshot: page.clone(),
+                        preview_rgba: None,
+                    });
+                }
+            }
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PipelineError::Cancelled);
+        }
+
+        // Sub-pass 1D: LaMa + solid-fill inpainting with full VRAM isolated to LaMa.
+        {
+            let mut inpaint_session =
+                manga_vision::InpaintSession::new(&ort_env, &models, config.enable_lama_inpainting);
+            for (idx, (page, masks)) in project
+                .pages
+                .iter_mut()
+                .zip(page_masks)
+                .enumerate()
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PipelineError::Cancelled);
+                }
+                let img = image::open(&page.source_image_path)?;
+                let inpainted_rgb = inpaint_session.inpaint_page(
+                    &img,
+                    &page.bubbles,
+                    &masks,
+                    config.lama_mask_pad,
+                )?;
+                let inpaint_path = stage_dir.join(format!("page_{idx:04}_inpainted.png"));
+                page.inpainted_image_path = Some(inpaint_path.clone());
+                page.stage = PageStage::Inpainted;
+                let inpaint_rgba = DynamicImage::ImageRgb8(inpainted_rgb.clone()).to_rgba8();
+                let raw_bytes = inpainted_rgb.as_raw().len();
+                if cached_inpaint_bytes + raw_bytes <= MAX_INPAINT_CACHE_BYTES {
+                    cached_inpaint_bytes += raw_bytes;
+                    inpainted_cache.push(Some(inpainted_rgb.clone()));
+                    disk_tx
+                        .send(DiskWriteJob::RgbPng {
+                            path: inpaint_path,
+                            img: inpainted_rgb,
+                        })
+                        .map_err(|_| PipelineError::OcrWorkerPanicked)?;
+                } else {
+                    inpainted_rgb.save(&inpaint_path)?;
+                    inpainted_cache.push(None);
+                }
+                emit_with_preview(idx, total_pages, page, inpaint_rgba, &mut on_progress);
+            }
+        }
+
+        // Pass 2: Translation + Typesetting (background PNG disk writes overlap with Pass 2 LLM work).
+        let _llama_guard = start_local_server_if_needed(&config)?;
+        let mut prev_context = String::new();
+
+        for (idx, (page, cached_rgb)) in project
+            .pages
+            .iter_mut()
+            .zip(inpainted_cache)
+            .enumerate()
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(PipelineError::Cancelled);
+            }
+
+            let summary = manga_translate::translate_page(
+                page,
+                &config.backend,
+                &config.glossary,
+                if prev_context.is_empty() {
+                    None
+                } else {
+                    Some(prev_context.as_str())
+                },
+                &config.target_language,
+                config.proxy_url.as_deref(),
+            )?;
+            if !summary.is_empty() {
+                prev_context = truncate_context(&summary, 600);
+            }
+            page.stage = PageStage::Translated;
+            on_progress(ProgressEvent {
+                page_index: idx,
+                total_pages,
+                stage: PageStage::Translated,
+                page_snapshot: page.clone(),
+                preview_rgba: None,
+            });
+
+            let base_img = match cached_rgb {
+                Some(rgb) => DynamicImage::ImageRgb8(rgb),
+                None => {
+                    let path = page
+                        .inpainted_image_path
+                        .as_deref()
+                        .unwrap_or(&page.source_image_path);
+                    image::open(path)?
+                }
+            };
+            let mut effective_bubbles = page.bubbles.clone();
+            for b in &mut effective_bubbles {
+                if b.font_scale_override.is_none() && (config.default_font_scale - 1.0).abs() > 0.01 {
+                    b.font_scale_override = Some(config.default_font_scale);
+                }
+            }
+            let rendered_rgba = manga_typeset::render_translated_page(
+                &base_img,
+                &effective_bubbles,
+                &font,
+            )?;
+            let rendered_path = stage_dir.join(format!("page_{idx:04}_final.png"));
+            page.rendered_image_path = Some(rendered_path.clone());
+            page.stage = PageStage::TypesetDone;
+            emit_with_preview(idx, total_pages, page, rendered_rgba.clone(), &mut on_progress);
+            disk_tx
+                .send(DiskWriteJob::RgbaPng {
+                    path: rendered_path,
+                    img: rendered_rgba,
+                })
+                .map_err(|_| PipelineError::OcrWorkerPanicked)?;
+        }
+
+        Ok(())
+    })();
+
+    drop(disk_tx);
+    let mut disk_err = None;
+    for worker in disk_workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if disk_err.is_none() {
+                    disk_err = Some(err);
+                }
+            }
+            Err(_) => {
+                if disk_err.is_none() {
+                    disk_err = Some(PipelineError::OcrWorkerPanicked);
+                }
+            }
+        }
+    }
+    run_res?;
+    if let Some(err) = disk_err {
+        return Err(err);
     }
 
     Ok(())

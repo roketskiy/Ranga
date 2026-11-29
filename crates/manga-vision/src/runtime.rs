@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ort::environment::Environment;
 use ort::ep;
+use ort::ep::ExecutionProvider;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
@@ -52,7 +53,7 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
     let specs: [(&Path, &str); 7] = [
         (
             &paths.bubble_det,
-            "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector_int8.onnx",
+            "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
         ),
         (
             &paths.bubble_seg,
@@ -144,33 +145,108 @@ pub fn init_ort_env(models_dir: &Path) -> Result<Environment, VisionError> {
         return Ok(existing.clone());
     }
     let dylib = find_ort_dylib(models_dir)?;
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = dylib.parent()
+        && dir.join("onnxruntime_providers_cuda.dll").is_file()
+        && dir.join("cudnn64_9.dll").is_file()
+    {
+        // cuDNN loads additional DLLs by name, outside the provider's directory search.
+        for name in ["nvrtc-builtins64_129.dll", "nvrtc64_120_0.dll"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                ort::util::preload_dylib(&path)
+                    .map_err(|err| VisionError::Provider(format!("{}: {err}", path.display())))?;
+            }
+        }
+        ep::cuda::preload_dylibs(None, Some(dir))?;
+        for name in ["cudnn_engines_tensor_ir64_9.dll", "cudnn_ext64_9.dll"] {
+            let path = dir.join(name);
+            if path.is_file() {
+                ort::util::preload_dylib(&path)
+                    .map_err(|err| VisionError::Provider(format!("{}: {err}", path.display())))?;
+            }
+        }
+    }
     let env = ort::init_from(&dylib)?
         .with_name("ranga-vision")
-        .with_execution_providers([
-            ep::CUDA::default().build(),
-            ep::DirectML::default().build(),
-            ep::CPU::default().build(),
-        ])
         .build()?;
+    eprintln!("ONNX Runtime: {}", dylib.display());
     *guard = Some(env.clone());
     Ok(env)
 }
 
-/// Builds an ONNX session with CUDA, DirectML, and CPU fallback order.
+/// Builds a GPU-only ONNX session using CUDA or DirectML (no silent CPU fallback).
+/// Set `RANGA_ORT_EP` to `cuda` or `directml` to require a specific GPU provider.
 pub fn build_session(env: &Environment, model_path: &Path) -> Result<Session, VisionError> {
-    let session = Session::builder(env)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| VisionError::Shape(e.to_string()))?
-        .with_intra_threads(4)
-        .map_err(|e| VisionError::Shape(e.to_string()))?
-        .with_execution_providers([
-            ep::CUDA::default().build(),
-            ep::DirectML::default().build(),
-            ep::CPU::default().build(),
-        ])
-        .map_err(|e| VisionError::Shape(e.to_string()))?
-        .commit_from_file(model_path)?;
-    Ok(session)
+    let preference = std::env::var("RANGA_ORT_EP").unwrap_or_else(|_| "auto".to_string());
+    if !matches!(preference.as_str(), "auto" | "cuda" | "directml") {
+        return Err(VisionError::Provider(format!(
+            "GPU execution provider is required (got RANGA_ORT_EP={preference}; expected auto, cuda or directml)"
+        )));
+    }
+    let model = model_path
+        .file_name()
+        .unwrap_or(model_path.as_os_str())
+        .to_string_lossy();
+    let new_builder = || -> Result<_, VisionError> {
+        Ok(Session::builder(env)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(ort::Error::from)?
+            .with_intra_threads(4)
+            .map_err(ort::Error::from)?
+            .with_log_id(&model)
+            .map_err(ort::Error::from)?)
+    };
+
+    let gpu_providers = [
+        (
+            "cuda",
+            ep::CUDA::is_available as fn() -> ort::Result<bool>,
+            ep::CUDA::default()
+                .with_arena_extend_strategy(ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_algorithm_search(ep::cuda::ConvAlgorithmSearch::Heuristic)
+                .build(),
+        ),
+        (
+            "directml",
+            ep::DirectML::is_available,
+            ep::DirectML::default()
+                .with_performance_preference(ep::directml::PerformancePreference::HighPerformance)
+                .build(),
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (name, is_available, provider) in gpu_providers {
+        if preference != "auto" && preference != name {
+            continue;
+        }
+        if !is_available()? {
+            failures.push(format!("{name}: unavailable in ONNX Runtime"));
+            continue;
+        }
+        let mut builder = new_builder()?;
+        if name == "directml" {
+            builder = builder.with_memory_pattern(false).map_err(ort::Error::from)?;
+        }
+        match provider.register(&mut builder) {
+            Ok(()) => {
+                let session = builder.commit_from_file(model_path)?;
+                eprintln!(
+                    "ONNX Runtime [{model}]: {} (GPU required)",
+                    provider.name()
+                );
+                return Ok(session);
+            }
+            Err(err) => {
+                failures.push(format!("{name}: {err}"));
+            }
+        }
+    }
+
+    Err(VisionError::Provider(format!(
+        "{model}: GPU execution provider required, CPU fallback is disabled ({})",
+        failures.join("; ")
+    )))
 }
 
 fn find_ort_dylib(models_dir: &Path) -> Result<PathBuf, VisionError> {
@@ -181,22 +257,35 @@ fn find_ort_dylib(models_dir: &Path) -> Result<PathBuf, VisionError> {
     #[cfg(target_os = "macos")]
     let lib_name = "libonnxruntime.dylib";
 
-    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
-        let candidate = PathBuf::from(&env_path);
+    if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH") {
+        let candidate = PathBuf::from(env_path);
         if candidate.is_file() {
             return Ok(candidate);
         }
+        return Err(VisionError::RuntimeNotFound(format!(
+            "ORT_DYLIB_PATH does not point to a file: {}",
+            candidate.display()
+        )));
     }
 
     let mut candidates = vec![
         models_dir.join("runtime").join(lib_name),
         models_dir.join(lib_name),
     ];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(lib_name));
-        candidates.push(dir.join("runtime").join(lib_name));
+    #[cfg(target_os = "windows")]
+    if std::env::var("RANGA_ORT_EP").as_deref() != Ok("directml") {
+        candidates.insert(0, models_dir.join("runtime").join("cuda").join(lib_name));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(4) {
+            #[cfg(target_os = "windows")]
+            if std::env::var("RANGA_ORT_EP").as_deref() != Ok("directml") {
+                candidates.push(dir.join("models").join("runtime").join("cuda").join(lib_name));
+            }
+            candidates.push(dir.join("models").join("runtime").join(lib_name));
+            candidates.push(dir.join("runtime").join(lib_name));
+            candidates.push(dir.join(lib_name));
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -207,7 +296,21 @@ fn find_ort_dylib(models_dir: &Path) -> Result<PathBuf, VisionError> {
         candidates.push(PathBuf::from(
             r"C:\Python312\Lib\site-packages\onnxruntime\capi\onnxruntime.dll",
         ));
-        if let Ok(output) = std::process::Command::new("python")
+    }
+
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let mut python = std::process::Command::new("python");
+        python.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if let Ok(output) = python
             .args([
                 "-c",
                 "import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi', 'onnxruntime.dll'))",
@@ -215,16 +318,10 @@ fn find_ort_dylib(models_dir: &Path) -> Result<PathBuf, VisionError> {
             .output()
             && output.status.success()
         {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !text.is_empty() {
-                candidates.push(PathBuf::from(text));
+            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if path.is_file() {
+                return Ok(path);
             }
-        }
-    }
-
-    for path in &candidates {
-        if path.is_file() {
-            return Ok(path.clone());
         }
     }
 
