@@ -17,6 +17,7 @@ use manga_core::TranslationBackend;
 use rune::AppHandle;
 use rune::Pixels;
 use rune::TextEdit;
+use rune_kit::shell::PaneState;
 
 /// Which visual layer the center canvas displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,17 +32,43 @@ pub enum PreviewMode {
 }
 
 impl PreviewMode {
-    /// Human-readable Chinese label for tab buttons.
+    pub const ALL: [Self; 6] = [
+        Self::BestResult,
+        Self::Final,
+        Self::Inpainted,
+        Self::Overlay,
+        Self::Original,
+        Self::SplitCompare,
+    ];
+
+    /// Human-readable Chinese label for segmented tabs.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::BestResult => "实时进度图",
-            Self::Final => "翻译成图",
-            Self::Inpainted => "去字底图",
-            Self::Overlay => "气泡与文字定位",
+            Self::BestResult => "实时",
+            Self::Final => "译图",
+            Self::Inpainted => "去字",
+            Self::Overlay => "定位",
             Self::Original => "原图",
-            Self::SplitCompare => "原图/译图对比",
+            Self::SplitCompare => "对比",
         }
+    }
+
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::BestResult => 0,
+            Self::Final => 1,
+            Self::Inpainted => 2,
+            Self::Overlay => 3,
+            Self::Original => 4,
+            Self::SplitCompare => 5,
+        }
+    }
+
+    #[must_use]
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::BestResult)
     }
 }
 
@@ -119,6 +146,12 @@ pub struct WorkbenchState {
     // Per-bubble editable Chinese translation buffers for `selected_page`.
     pub bubble_edits: Vec<BubbleEditEntry>,
     pub scratch_edit: TextEdit,
+
+    // OpenCode Rune shell pane & appearance states.
+    pub sidebar_pane: PaneState,
+    pub inspector_pane: PaneState,
+    pub settings_expanded: bool,
+    pub dark_override: Option<bool>,
 }
 
 impl Default for WorkbenchState {
@@ -172,7 +205,23 @@ impl WorkbenchState {
             font_scale_input: TextEdit::new(font_scale_str),
             bubble_edits: Vec::new(),
             scratch_edit: TextEdit::default(),
+            sidebar_pane: PaneState::new(268.0).range(210.0, 380.0),
+            inspector_pane: PaneState::new(340.0).range(280.0, 480.0),
+            settings_expanded: true,
+            dark_override: None,
         }
+    }
+
+    /// Resolves dark vs light mode from explicit user toggle or host OS preference.
+    #[must_use]
+    pub fn effective_dark(&self, system_dark: bool) -> bool {
+        self.dark_override.unwrap_or(system_dark)
+    }
+
+    /// Toggles between dark and light OpenCode appearance.
+    pub fn toggle_appearance(&mut self, system_dark: bool) {
+        let cur = self.effective_dark(system_dark);
+        self.dark_override = Some(!cur);
     }
 
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).

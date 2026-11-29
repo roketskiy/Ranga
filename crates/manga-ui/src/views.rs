@@ -1,57 +1,113 @@
-//! Rune view tree for the Ranga automated manga translation workbench.
+//! OpenCode Rune-style workbench views for Ranga.
 
 use manga_core::ArchiveFormat;
+use manga_core::BubbleKind;
+use manga_core::PageStage;
+use manga_core::TextOrientation;
 use rune::Color;
 use rune::Cx;
 use rune::El;
 use rune::FileDialogOptions;
+use rune::KeyEvent;
 use rune::ScrollSpec;
+use rune::Spring;
 use rune::SurfaceFit;
+use rune::TextEdit;
+use rune::Tx;
 use rune::col;
 use rune::el;
+use rune::icon;
 use rune::row;
+use rune::spacer;
 use rune::text;
-use rune::text_input;
-use rune::tok;
-use rune::tok::Theme;
-use rune::tok::radius;
-use rune::tok::space;
-use rune::tok::type_;
+use rune_kit::Badge;
+use rune_kit::BadgeVariant;
+use rune_kit::Button;
+use rune_kit::ButtonVariant;
+use rune_kit::Card;
+use rune_kit::ControlSize;
+use rune_kit::Divider;
+use rune_kit::IconButton;
+use rune_kit::IconButtonVariant;
+use rune_kit::Kit;
+use rune_kit::Progress;
+use rune_kit::ProgressCircle;
+use rune_kit::SegmentedControl;
+use rune_kit::Switch;
+use rune_kit::TextInput;
+use rune_kit::shell;
+use rune_kit::shell::PaneMotion;
+use rune_kit::shell::RowStatus;
+use rune_kit::shell::Sidebar;
+use rune_kit::shell::SidebarRow;
+use rune_kit::shell::SidebarSection;
+use rune_kit::shell::SidebarToggle;
+use rune_kit::shell::SplitView;
+use rune_kit::shell::TOOLBAR_HEIGHT;
+use rune_kit::shell::Toolbar;
+use rune_theme_opencode::icons as oc;
 
 use crate::state::EngineKind;
 use crate::state::PreviewMode;
 use crate::state::SingleStage;
 use crate::state::WorkbenchState;
 
-const ACCENT_GREEN: Color = Color { r: 0.22, g: 0.78, b: 0.52, a: 1.0 };
-const ACCENT_AMBER: Color = Color { r: 0.94, g: 0.68, b: 0.24, a: 1.0 };
-const ACCENT_RED: Color = Color { r: 0.88, g: 0.34, b: 0.36, a: 1.0 };
+/// Global keyboard shortcuts matching the OpenCode desktop shell.
+pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if shell::is_sidebar_toggle(ev) {
+        s.sidebar_pane.toggle();
+        return true;
+    }
+    if ev.is_command('i') && ev.mods.alt {
+        s.inspector_pane.toggle();
+        return true;
+    }
+    false
+}
 
-/// Builds the full three-column workbench layout.
+/// Builds the OpenCode Rune-styled three-pane workbench.
 pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
-    let t = tok::theme(cx.system_dark());
-    let [top, right, bottom, left] = cx.safe_area();
-    let accent = tok::accent(0, cx.system_dark());
+    let sys_dark = cx.system_dark();
+    let dark = state.effective_dark(sys_dark);
+    let k = rune_theme_opencode::kit(dark);
+    let c = &k.c;
 
-    let main_area = row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(space::S2)
-        .child(left_sidebar(state, t, accent))
-        .child(center_canvas(state, t, accent))
-        .child(right_inspector(state, t, accent));
+    let sidebar = build_sidebar(state, k, dark);
+    let main = build_main_pane(state, k);
+    let inspector = build_inspector(state, k);
+    let toolbar = build_toolbar(state, k, dark, sys_dark);
 
-    col()
-        .key("workbench-root")
+    let toggle = SidebarToggle::new()
+        .size(ControlSize::Large)
+        .past_lights(12.0)
+        .edge(12.0)
+        .gap(6.0)
+        .in_header()
+        .unread(state.running)
+        .labels("显示侧边栏", "隐藏侧边栏");
+
+    let split = SplitView::new(main)
+        .sidebar(&state.sidebar_pane, |s: &mut WorkbenchState| &mut s.sidebar_pane, sidebar)
+        .inspector(&state.inspector_pane, |s: &mut WorkbenchState| &mut s.inspector_pane, inspector)
+        .toolbar(toolbar)
+        .titlebar_inset(cx.titlebar_inset())
+        .toolbar_in_panel()
+        .flat_main(true)
+        .sidebar_padding(8.0, 8.0)
+        .sidebar_toggle(toggle)
+        .pane_motion(PaneMotion::new().spring(Spring::new(0.28, 0.0)))
+        .reduced_motion(cx.is_reduced_motion())
+        .grip_labels("调整侧边栏宽度", "调整校对栏宽度")
+        .build(k);
+
+    let border_color = if state.drop_hover { c.border_focus } else { Color::TRANSPARENT };
+    let border_w = if state.drop_hover { 2.0 } else { 0.0 };
+
+    el().key("workbench-root")
         .w_full()
         .h_full()
-        .pt(space::S2 + top)
-        .pr(space::S2 + right)
-        .pb(space::S2 + bottom)
-        .pl(space::S2 + left)
-        .gap(space::S2)
-        .fill(t.bg)
+        .fill(c.bg_deep)
+        .border(border_w, border_color)
         .on_drop_hover(|s: &mut WorkbenchState, over, _| {
             s.drop_hover = over;
         })
@@ -59,57 +115,60 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             s.drop_hover = false;
             s.import_dropped_paths(paths);
         })
-        .child(top_toolbar(state, t, accent))
-        .child(progress_banner(state, t, accent))
-        .child(main_area)
+        .child(split)
 }
 
-fn top_toolbar(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let import_file = action_btn("import-file", "导入 CBZ / ZIP / 图片", t.control_off, t.text)
-        .on_press_tx(|_: &mut WorkbenchState, tx| {
-            let opts = FileDialogOptions {
-                title: "选择漫画压缩包或图片".to_string(),
-                ..FileDialogOptions::default()
-            }
-            .filter("漫画文件", &["cbz", "zip", "png", "jpg", "jpeg", "webp"]);
-            tx.open_file(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.import_input_path(&path);
-                }
-            });
-        });
+fn build_toolbar(state: &WorkbenchState, k: &Kit, dark: bool, sys_dark: bool) -> Toolbar {
+    let labels: [&str; 6] = [
+        PreviewMode::ALL[0].label(),
+        PreviewMode::ALL[1].label(),
+        PreviewMode::ALL[2].label(),
+        PreviewMode::ALL[3].label(),
+        PreviewMode::ALL[4].label(),
+        PreviewMode::ALL[5].label(),
+    ];
+    let preview_tabs = SegmentedControl::new(&labels, Some(state.preview_mode.index()))
+        .label("预览视图")
+        .as_tabs()
+        .fit()
+        .on_pick(|s: &mut WorkbenchState, i, _| {
+            s.set_preview_mode(PreviewMode::from_index(i));
+        })
+        .build(k)
+        .key("preview-tabs");
 
-    let import_dir = action_btn("import-folder", "导入文件夹", t.control_off, t.text)
-        .on_press_tx(|_: &mut WorkbenchState, tx| {
-            let opts = FileDialogOptions {
-                title: "选择漫画图片文件夹".to_string(),
-                ..FileDialogOptions::default()
-            };
-            tx.open_folder(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.import_input_path(&path);
-                }
-            });
-        });
+    let follow_switch = Switch::new(state.auto_follow)
+        .web()
+        .label("跟随")
+        .on_toggle(|s: &mut WorkbenchState| {
+            s.auto_follow = !s.auto_follow;
+        })
+        .build(k)
+        .key("follow-switch");
 
     let run_btn = if state.running {
-        action_btn("stop-pipeline", "停止流水线", ACCENT_RED, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+        Button::new("停止")
+            .icon(&oc::STOP)
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut WorkbenchState| s.stop_pipeline())
+            .build(k)
+            .key("stop-pipeline")
     } else {
-        action_btn("start-pipeline", "开始全自动翻译", accent, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+        Button::new("开始翻译")
+            .icon(&oc::ARROW_RIGHT)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
             .on_press(|s: &mut WorkbenchState| s.start_auto_pipeline())
+            .build(k)
+            .key("start-pipeline")
     };
 
-    let follow_label = if state.auto_follow { "自动跟随进度：开" } else { "自动跟随进度：关" };
-    let follow_btn = action_btn(
-        "toggle-follow",
-        follow_label,
-        if state.auto_follow { accent.alpha(0.20) } else { t.control_off },
-        t.text,
-    )
-    .on_press(|s: &mut WorkbenchState| s.auto_follow = !s.auto_follow);
-
-    let export_archive = action_btn("export-cbz", "导出 CBZ / ZIP", ACCENT_GREEN, Color { r: 0.05, g: 0.12, b: 0.08, a: 1.0 })
+    let export_archive = Button::new("导出 CBZ")
+        .icon(&oc::DOWNLOAD)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help("导出翻译后的 CBZ / ZIP 漫画包")
         .on_press_tx(|s: &mut WorkbenchState, tx| {
             let default_name = format!("{}_zh.cbz", s.project.title);
             let opts = FileDialogOptions {
@@ -125,9 +184,14 @@ fn top_toolbar(state: &WorkbenchState, t: Theme, accent: Color) -> El {
                     s.export_to_path(&path, fmt);
                 }
             });
-        });
+        })
+        .build(k)
+        .key("export-cbz");
 
-    let export_dir = action_btn("export-folder", "导出目录", t.control_off, t.text)
+    let export_dir = IconButton::new(&oc::FOLDER)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .help("导出 PNG 图片到目录")
         .on_press_tx(|_: &mut WorkbenchState, tx| {
             let opts = FileDialogOptions {
                 title: "选择导出图片目录".to_string(),
@@ -138,331 +202,392 @@ fn top_toolbar(state: &WorkbenchState, t: Theme, accent: Color) -> El {
                     s.export_to_path(&path, ArchiveFormat::Folder);
                 }
             });
-        });
+        })
+        .build(k)
+        .key("export-folder");
 
-    row()
-        .key("toolbar")
-        .w_full()
-        .px(space::S3)
-        .py(space::S2)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .justify_between()
-        .center_y()
-        .child(
-            row()
-                .gap(space::S2)
-                .center_y()
-                .child(text("Ranga · 日漫自动翻译工作台").font(type_::TITLE).color(t.text))
-                .child(import_file)
-                .child(import_dir),
-        )
-        .child(
-            row()
-                .gap(space::S2)
-                .center_y()
-                .child(follow_btn)
-                .child(run_btn)
-                .child(export_archive)
-                .child(export_dir),
-        )
+    let theme_btn = IconButton::new(&oc::APPEARANCE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .help(if dark { "切换为浅色外观" } else { "切换为深色外观" })
+        .on_press(move |s: &mut WorkbenchState| {
+            s.toggle_appearance(sys_dark);
+        })
+        .build(k)
+        .key("theme-toggle");
+
+    let inspector_btn = IconButton::new(&shell::INSPECTOR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .expanded(state.inspector_pane.is_open())
+        .help(if state.inspector_pane.is_open() { "隐藏校对面板" } else { "显示校对面板" })
+        .shortcut("alt+i")
+        .on_press(|s: &mut WorkbenchState| s.inspector_pane.toggle())
+        .build(k)
+        .key("inspector-toggle");
+
+    Toolbar::new()
+        .leading(preview_tabs)
+        .trailing(follow_switch)
+        .trailing(run_btn)
+        .trailing(export_archive)
+        .trailing(export_dir)
+        .trailing(theme_btn)
+        .trailing(inspector_btn)
 }
 
-fn progress_banner(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let frac = state.overall_progress();
-    let pct = (frac * 100.0).round() as u32;
-    let fill_color = if state.running { ACCENT_AMBER } else if pct == 100 { ACCENT_GREEN } else { accent };
-    let bar_fill = el()
-        .key("progress-fill")
-        .h(6.0)
-        .w_frac(frac)
-        .radius(3.0)
-        .fill(fill_color);
-    let track = el()
-        .key("progress-track")
-        .w(260.0)
-        .h(6.0)
-        .radius(3.0)
-        .fill(t.control_off)
-        .child(bar_fill);
+fn build_sidebar(state: &WorkbenchState, k: &Kit, dark: bool) -> El {
+    let c = &k.c;
+    let brand_dot = el()
+        .key("brand-dot")
+        .size(8.0, 8.0)
+        .radius(4.0)
+        .fill(rune_theme_opencode::brand(dark))
+        .a11y_hidden();
 
-    let border_color = if state.drop_hover { accent } else { t.card_border };
-    row()
-        .key("status-banner")
+    let header_title = row()
+        .key("brand-header")
         .w_full()
-        .px(space::S3)
-        .py(space::S2)
-        .radius(radius::SM)
-        .fill(t.card)
-        .border(if state.drop_hover { 2.0 } else { 1.0 }, border_color)
-        .justify_between()
+        .pt(10.0)
+        .pb(6.0)
+        .gap(8.0)
         .center_y()
+        .child(brand_dot)
+        .child(text("Ranga").font(k.ty.ui_medium).color(c.text_base))
+        .child(Badge::new("AI 汉化").variant(BadgeVariant::Subtle).build(k))
+        .child(spacer())
         .child(
-            text(state.status_line.as_str())
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .truncate()
-                .shrink(),
-        )
-        .child(
-            row()
-                .gap(space::S2)
-                .center_y()
-                .child(text(format!("{} · {}%", state.current_stage_label, pct)).font(type_::LABEL).color(t.text))
-                .child(track),
-        )
-}
-
-fn left_sidebar(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let mut page_list = col().key("page-list").w_full().gap(4.0);
-    if state.project.pages.is_empty() {
-        page_list = page_list.child(
-            col()
-                .w_full()
-                .padding(space::S3)
-                .radius(radius::SM)
-                .fill(t.control_off.alpha(0.45))
-                .child(text("暂无页面").font(type_::LABEL).color(t.text))
-                .child(
-                    text("将 .cbz / .zip / 图片拖入窗口，或点击上方导入按钮。")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
+            text(format!("{} 页", state.project.pages.len()))
+                .font(k.ty.mono)
+                .color(c.text_faint),
         );
+
+    let import_file = Button::new("打开文件")
+        .icon(&oc::FILE_DOCUMENT)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help("导入 .cbz / .zip 漫画包或图片")
+        .on_press_tx(|_: &mut WorkbenchState, tx| {
+            let opts = FileDialogOptions {
+                title: "选择漫画压缩包或图片".to_string(),
+                ..FileDialogOptions::default()
+            }
+            .filter("漫画文件", &["cbz", "zip", "png", "jpg", "jpeg", "webp"]);
+            tx.open_file(opts, |s: &mut WorkbenchState, res, _| {
+                if let Ok(Some(path)) = res {
+                    s.import_input_path(&path);
+                }
+            });
+        })
+        .build(k)
+        .key("import-file")
+        .grow(1.0);
+
+    let import_dir = Button::new("文件夹")
+        .icon(&oc::FOLDER)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .help("导入整目录漫画图片")
+        .on_press_tx(|_: &mut WorkbenchState, tx| {
+            let opts = FileDialogOptions {
+                title: "选择漫画图片文件夹".to_string(),
+                ..FileDialogOptions::default()
+            };
+            tx.open_folder(opts, |s: &mut WorkbenchState, res, _| {
+                if let Ok(Some(path)) = res {
+                    s.import_input_path(&path);
+                }
+            });
+        })
+        .build(k)
+        .key("import-folder");
+
+    let import_row = row().key("import-actions").w_full().gap(6.0).child(import_file).child(import_dir);
+
+    let mut sb = Sidebar::new()
+        .label("页面与参数侧栏")
+        .inset(8.0)
+        .header_gap(6.0)
+        .header_padding(2.0, 8.0)
+        .row_gap(2.0)
+        .header(header_title)
+        .header(import_row);
+
+    if state.project.pages.is_empty() {
+        let empty = Card::new()
+            .accent(c.border_focus)
+            .title("等待导入漫画", Some(&oc::PHOTO))
+            .description("将 .cbz / .zip 或图片拖入窗口，或点击上方按钮载入。")
+            .build(k)
+            .key("empty-queue-card");
+        sb = sb.child(col().w_full().py(4.0).child(empty));
     } else {
+        let mut section = SidebarSection::new("页面队列").count(state.project.pages.len());
         for page in &state.project.pages {
             let idx = page.index;
             let active = idx == state.selected_page;
-            let bg = if active { accent.alpha(0.22) } else { t.control_off.alpha(0.45) };
-            let border = if active { accent } else { t.card_border };
-            let item = col()
-                .key(format!("page-item-{idx}"))
-                .w_full()
-                .px(space::S2)
-                .py(space::S1)
-                .radius(radius::SM)
-                .fill(bg)
-                .border(1.0, border)
-                .on_press(move |s: &mut WorkbenchState| s.select_page(idx))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .child(text(format!("#{} {}", idx + 1, page.name)).font(type_::LABEL).color(t.text).truncate().shrink())
-                        .child(text(format!("{}框", page.bubbles.len())).font(type_::LABEL).color(t.text_secondary)),
-                )
-                .child(text(page.stage.label_zh()).font(type_::BODY).color(t.text_secondary));
-            page_list = page_list.child(item);
+            let mut r = SidebarRow::new(format!("#{} {}", idx + 1, page.name))
+                .subtitle(page.stage.label_zh())
+                .badge(format!("{}", page.bubbles.len()))
+                .selected(active)
+                .on_select(move |s: &mut WorkbenchState, _| {
+                    s.select_page(idx);
+                });
+
+            match page.stage {
+                PageStage::TypesetDone => {
+                    r = r.status(RowStatus::Other(
+                        icon(&oc::CIRCLE_CHECK, 13.0).color(c.success.icon).a11y_hidden(),
+                    ));
+                }
+                PageStage::Failed { .. } => {
+                    r = r.status(RowStatus::Attention);
+                }
+                _ if state.running && active => {
+                    r = r.status(RowStatus::Busy);
+                }
+                _ => {}
+            }
+
+            section = section.row(r.build(k).key(format!("page-row-{idx}")));
         }
+        sb = sb.section(section);
     }
 
-    let engine_panel = translation_engine_panel(state, t, accent);
-
-    col()
-        .key("left-sidebar")
-        .w(280.0)
-        .h_full()
-        .min_h(0.0)
-        .gap(space::S2)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .padding(space::S2)
-                .gap(space::S2)
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(text(format!("页面队列（{} 页）", state.project.pages.len())).font(type_::TITLE).color(t.text))
-                .child(
-                    page_list
-                        .scroll(ScrollSpec { stick_bottom: false })
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .w_full(),
-                ),
-        )
-        .child(engine_panel)
+    sb = sb.footer(build_engine_footer(state, k));
+    sb.build(k)
 }
 
-fn translation_engine_panel(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let is_local = state.engine_kind == EngineKind::LocalHyMt3;
-    let local_tab = action_btn(
-        "engine-local",
-        "本地 Hy-MT3",
-        if is_local { accent } else { t.control_off },
-        if is_local { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { t.text },
-    )
-    .on_press(|s: &mut WorkbenchState| {
-        s.engine_kind = EngineKind::LocalHyMt3;
-        s.apply_engine_settings();
-    });
+fn build_engine_footer(state: &WorkbenchState, k: &Kit) -> El {
+    let c = &k.c;
+    let chevron = if state.settings_expanded { &oc::CHEVRON_DOWN } else { &oc::CHEVRON_RIGHT };
+    let header = row()
+        .key("settings-drawer-toggle")
+        .role("button")
+        .label("展开或收起模型与调试参数")
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .px(6.0)
+        .radius(k.radius.sm)
+        .center_y()
+        .gap(6.0)
+        .hover_fill(c.hover)
+        .on_press(|s: &mut WorkbenchState| {
+            s.settings_expanded = !s.settings_expanded;
+        })
+        .child(icon(&oc::SLIDERS, 14.0).color(c.icon_muted).a11y_hidden())
+        .child(text("引擎与阈值").font(k.ty.ui_medium).color(c.text_base))
+        .child(spacer())
+        .child(icon(chevron, 13.0).color(c.icon_faint).a11y_hidden());
 
-    let remote_tab = action_btn(
-        "engine-remote",
-        "远程 OpenAI",
-        if !is_local { accent } else { t.control_off },
-        if !is_local { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { t.text },
-    )
-    .on_press(|s: &mut WorkbenchState| {
-        s.engine_kind = EngineKind::RemoteOpenAi;
-        s.apply_engine_settings();
-    });
+    let mut box_col = col()
+        .key("engine-footer")
+        .w_full()
+        .gap(8.0)
+        .pt(6.0)
+        .child(Divider::horizontal().build(k))
+        .child(header);
 
-    let mut fields = col().w_full().gap(6.0);
-    if is_local {
-        fields = fields
-            .child(text("GGUF 模型路径（tencent/Hy-MT3-1.8B）").font(type_::LABEL).color(t.text_secondary))
-            .child(
-                text_input(&state.local_model_path, type_::BODY)
-                    .key("local-model-input")
-                    .label("GGUF 模型路径")
-                    .w_full()
-                    .h(32.0)
-                    .px(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .color(t.text)
-                    .on_edit(|s: &mut WorkbenchState| &mut s.local_model_path),
-            );
-    } else {
-        fields = fields
-            .child(text("OpenAI Base URL").font(type_::LABEL).color(t.text_secondary))
-            .child(
-                text_input(&state.remote_base_url, type_::BODY)
-                    .key("remote-url-input")
-                    .label("OpenAI Base URL")
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .color(t.text)
-                    .on_edit(|s: &mut WorkbenchState| &mut s.remote_base_url),
-            )
-            .child(text("API Key").font(type_::LABEL).color(t.text_secondary))
-            .child(
-                text_input(&state.remote_api_key, type_::BODY)
-                    .key("remote-key-input")
-                    .label("OpenAI API Key")
-                    .placeholder("sk-...", t.text_secondary)
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .color(t.text)
-                    .on_edit(|s: &mut WorkbenchState| &mut s.remote_api_key),
-            )
-            .child(text("模型名称").font(type_::LABEL).color(t.text_secondary))
-            .child(
-                text_input(&state.remote_model, type_::BODY)
-                    .key("remote-model-input")
-                    .label("远程模型名称")
-                    .w_full()
-                    .h(30.0)
-                    .px(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .color(t.text)
-                    .on_edit(|s: &mut WorkbenchState| &mut s.remote_model),
-            );
+    if !state.settings_expanded {
+        return box_col;
     }
 
-    fields = fields
-        .child(text("代理地址（模型下载与远程接口）").font(type_::LABEL).color(t.text_secondary))
-        .child(
-            text_input(&state.proxy_url, type_::BODY)
-                .key("proxy-input")
-                .label("代理地址")
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .color(t.text)
-                .on_edit(|s: &mut WorkbenchState| &mut s.proxy_url),
-        )
-        .child(text("单步调试参数（气泡阈值 / 文字阈值 / 字号倍率）").font(type_::LABEL).color(t.text_secondary))
+    let engine_idx = usize::from(state.engine_kind == EngineKind::RemoteOpenAi);
+    let engine_seg = SegmentedControl::new(&["本地 Hy-MT3", "远程 OpenAI"], Some(engine_idx))
+        .label("翻译引擎")
+        .width(None)
+        .on_pick(|s: &mut WorkbenchState, idx, _| {
+            s.engine_kind = if idx == 0 { EngineKind::LocalHyMt3 } else { EngineKind::RemoteOpenAi };
+            s.apply_engine_settings();
+        })
+        .build(k)
+        .key("engine-selector");
+
+    box_col = box_col.child(engine_seg);
+
+    if state.engine_kind == EngineKind::LocalHyMt3 {
+        box_col = box_col.child(compact_input(
+            "GGUF 模型路径",
+            "local-model-input",
+            &state.local_model_path,
+            false,
+            |s| &mut s.local_model_path,
+            k,
+        ));
+    } else {
+        box_col = box_col
+            .child(compact_input(
+                "Base URL",
+                "remote-url-input",
+                &state.remote_base_url,
+                false,
+                |s| &mut s.remote_base_url,
+                k,
+            ))
+            .child(compact_input(
+                "API Key",
+                "remote-key-input",
+                &state.remote_api_key,
+                true,
+                |s| &mut s.remote_api_key,
+                k,
+            ))
+            .child(compact_input(
+                "模型",
+                "remote-model-input",
+                &state.remote_model,
+                false,
+                |s| &mut s.remote_model,
+                k,
+            ));
+    }
+
+    box_col = box_col
+        .child(compact_input(
+            "代理地址",
+            "proxy-input",
+            &state.proxy_url,
+            false,
+            |s| &mut s.proxy_url,
+            k,
+        ))
         .child(
             row()
+                .key("tuning-row")
                 .w_full()
                 .gap(6.0)
-                .child(
-                    text_input(&state.bubble_thresh_input, type_::BODY)
-                        .key("bubble-thresh-input")
-                        .label("气泡阈值")
-                        .grow(1.0)
-                        .h(28.0)
-                        .px(6.0)
-                        .radius(radius::SM)
-                        .fill(t.bg)
-                        .color(t.text)
-                        .on_edit(|s: &mut WorkbenchState| &mut s.bubble_thresh_input),
-                )
-                .child(
-                    text_input(&state.text_thresh_input, type_::BODY)
-                        .key("text-thresh-input")
-                        .label("文字阈值")
-                        .grow(1.0)
-                        .h(28.0)
-                        .px(6.0)
-                        .radius(radius::SM)
-                        .fill(t.bg)
-                        .color(t.text)
-                        .on_edit(|s: &mut WorkbenchState| &mut s.text_thresh_input),
-                )
-                .child(
-                    text_input(&state.font_scale_input, type_::BODY)
-                        .key("font-scale-input")
-                        .label("字号倍率")
-                        .grow(1.0)
-                        .h(28.0)
-                        .px(6.0)
-                        .radius(radius::SM)
-                        .fill(t.bg)
-                        .color(t.text)
-                        .on_edit(|s: &mut WorkbenchState| &mut s.font_scale_input),
-                ),
+                .child(tiny_metric_input(
+                    "气泡阈值",
+                    "bubble-thresh-input",
+                    &state.bubble_thresh_input,
+                    |s| &mut s.bubble_thresh_input,
+                    k,
+                ))
+                .child(tiny_metric_input(
+                    "文字阈值",
+                    "text-thresh-input",
+                    &state.text_thresh_input,
+                    |s| &mut s.text_thresh_input,
+                    k,
+                ))
+                .child(tiny_metric_input(
+                    "字号倍率",
+                    "font-scale-input",
+                    &state.font_scale_input,
+                    |s| &mut s.font_scale_input,
+                    k,
+                )),
         );
 
-    col()
-        .key("engine-panel")
-        .w_full()
-        .padding(space::S2)
-        .gap(space::S2)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(text("翻译引擎设置").font(type_::TITLE).color(t.text))
-        .child(row().w_full().gap(6.0).child(local_tab).child(remote_tab))
-        .child(fields)
+    box_col
 }
 
-fn center_canvas(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let modes = [
-        PreviewMode::BestResult,
-        PreviewMode::Final,
-        PreviewMode::Inpainted,
-        PreviewMode::Overlay,
-        PreviewMode::Original,
-        PreviewMode::SplitCompare,
-    ];
-    let mut tabs = row().w_full().gap(6.0);
-    for mode in modes {
-        let active = state.preview_mode == mode;
-        let btn = action_btn(
-            &format!("mode-{mode:?}"),
-            mode.label(),
-            if active { accent } else { t.control_off },
-            if active { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { t.text },
-        )
-        .on_press(move |s: &mut WorkbenchState| s.set_preview_mode(mode));
-        tabs = tabs.child(btn);
+fn compact_input(
+    caption: &str,
+    key: &str,
+    edit: &TextEdit,
+    secure: bool,
+    access: fn(&mut WorkbenchState) -> &mut TextEdit,
+    k: &Kit,
+) -> El {
+    let mut ti = TextInput::new(edit)
+        .label(caption)
+        .width(None)
+        .height(28.0)
+        .text_style(k.ty.small)
+        .on_edit(access);
+    if secure {
+        ti = ti.secure();
     }
+    col()
+        .key(format!("{key}-wrap"))
+        .w_full()
+        .gap(3.0)
+        .child(text(caption).font(k.ty.caption()).color(k.c.text_faint))
+        .child(ti.build(k).key(key))
+}
+
+fn tiny_metric_input(
+    caption: &str,
+    key: &str,
+    edit: &TextEdit,
+    access: fn(&mut WorkbenchState) -> &mut TextEdit,
+    k: &Kit,
+) -> El {
+    let ti = TextInput::new(edit)
+        .label(caption)
+        .width(None)
+        .height(26.0)
+        .text_style(k.ty.mono)
+        .on_edit(access)
+        .build(k)
+        .key(key);
+    col()
+        .key(format!("{key}-wrap"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(caption).font(k.ty.caption()).color(k.c.text_faint))
+        .child(ti)
+}
+
+fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
+    let c = &k.c;
+    let frac = state.overall_progress();
+    let pct = (frac * 100.0).round() as u32;
+
+    let stages = [
+        (SingleStage::Bubbles, "1 气泡"),
+        (SingleStage::TextLoc, "2 定位"),
+        (SingleStage::Ocr, "3 OCR"),
+        (SingleStage::Inpaint, "4 去字"),
+        (SingleStage::Translate, "5 翻译"),
+        (SingleStage::Typeset, "6 嵌字"),
+    ];
+    let mut stage_buttons = row().key("stage-debug-strip").gap(2.0).center_y();
+    for (st, short_label) in stages {
+        let btn = Button::new(short_label)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(format!("仅对当前页执行：{}", st.label()))
+            .on_press(move |s: &mut WorkbenchState| s.run_single_stage_test(st))
+            .build(k)
+            .key(format!("stage-{st:?}"));
+        stage_buttons = stage_buttons.child(btn);
+    }
+
+    let status_bar = row()
+        .key("stage-and-status-band")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .fill(c.bg_base)
+        .justify_between()
+        .center_y()
+        .gap(12.0)
+        .child(stage_buttons)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text(state.status_line.as_str())
+                        .font(k.ty.caption())
+                        .color(c.text_muted)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(ProgressCircle::new(frac).size(13.0).label("总进度").build(k))
+                .child(
+                    text(format!("{pct}%"))
+                        .font(k.ty.mono)
+                        .color(c.text_muted),
+                )
+                .child(el().w(72.0).child(Progress::new(Some(frac)).build(k))),
+        );
 
     let viewport = if state.project.pages.is_empty() {
         col()
@@ -470,193 +595,134 @@ fn center_canvas(state: &WorkbenchState, t: Theme, accent: Color) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
+            .fill(c.layer_01)
             .center()
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(text("拖入漫画 .cbz / .zip / 图片开始处理").font(type_::TITLE).color(t.text_secondary))
+            .gap(10.0)
+            .child(icon(&oc::PHOTO, 32.0).color(c.icon_faint).a11y_hidden())
+            .child(text("拖入 .cbz / .zip 漫画包或图片开始处理").font(k.ty.ui_medium).color(c.text_muted))
+            .child(
+                text("支持逐阶段独立调试，本地 Hy-MT3-1.8B 离线推理与 OpenAI 接口双引擎切换")
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            )
     } else if state.preview_mode == PreviewMode::SplitCompare {
         row()
             .key("split-canvas")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(space::S2)
-            .child(
-                el().key("orig-pane")
-                    .grow(1.0)
-                    .h_full()
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .pixels_fit(&state.original_pixels, SurfaceFit::Fit),
-            )
-            .child(
-                el().key("stage-pane")
-                    .grow(1.0)
-                    .h_full()
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .pixels_fit(&state.stage_pixels, SurfaceFit::Fit),
-            )
+            .padding(12.0)
+            .gap(12.0)
+            .fill(c.layer_01)
+            .child(image_pane("orig-pane", "原图", &state.original_pixels, k))
+            .child(image_pane("stage-pane", "译图", &state.stage_pixels, k))
     } else {
-        el().key("single-canvas")
+        col()
+            .key("single-canvas")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .radius(radius::SM)
-            .fill(t.bg)
-            .pixels_fit(&state.stage_pixels, SurfaceFit::Fit)
+            .padding(12.0)
+            .fill(c.layer_01)
+            .child(
+                el().key("stage-fit")
+                    .w_full()
+                    .h_full()
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base)
+                    .border(0.5, c.border_base)
+                    .pixels_fit(&state.stage_pixels, SurfaceFit::Fit),
+            )
     };
 
-    let stages = [
-        SingleStage::Bubbles,
-        SingleStage::TextLoc,
-        SingleStage::Ocr,
-        SingleStage::Inpaint,
-        SingleStage::Translate,
-        SingleStage::Typeset,
-    ];
-    let mut stage_bar = row().key("single-stage-bar").w_full().gap(6.0).center_y();
-    stage_bar = stage_bar.child(text("单步测试：").font(type_::LABEL).color(t.text_secondary));
-    for st in stages {
-        let btn = action_btn(&format!("stage-{st:?}"), st.label(), t.control_off, t.text)
-            .on_press(move |s: &mut WorkbenchState| s.run_single_stage_test(st));
-        stage_bar = stage_bar.child(btn);
-    }
-
     col()
-        .key("center-canvas")
-        .grow(1.0)
+        .key("main-workspace")
+        .w_full()
         .h_full()
-        .min_w(0.0)
         .min_h(0.0)
-        .padding(space::S2)
-        .gap(space::S2)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(tabs)
-        .child(stage_bar)
+        .fill(c.bg_base)
+        .child(status_bar)
+        .child(Divider::horizontal().build(k))
         .child(viewport)
 }
 
-fn right_inspector(state: &WorkbenchState, t: Theme, accent: Color) -> El {
-    let retranslate_btn = action_btn("retranslate-page", "重翻本页", t.control_off, t.text)
-        .on_press(|s: &mut WorkbenchState| s.retranslate_active_page());
-    let apply_btn = action_btn("apply-rerender", "应用并重绘", accent, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
-        .on_press(|s: &mut WorkbenchState| s.apply_edits_and_rerender());
+fn image_pane(key: &str, badge: &str, pixels: &rune::Pixels, k: &Kit) -> El {
+    let c = &k.c;
+    el().key(key.to_string())
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(0.5, c.border_base)
+        .child(el().w_full().h_full().pixels_fit(pixels, SurfaceFit::Fit))
+        .child(
+            el().pin(Some(8.0), None, None, Some(8.0))
+                .child(Badge::new(badge).variant(BadgeVariant::Neutral).build(k)),
+        )
+}
 
-    let mut list = col().key("bubble-list").w_full().gap(space::S2);
+fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
+    let c = &k.c;
+    let bubble_count = state.project.pages.get(state.selected_page).map_or(0, |p| p.bubbles.len());
+
+    let retranslate_btn = Button::new("重翻")
+        .icon(&oc::REFRESH)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .help("仅重新翻译当前选中页")
+        .on_press(|s: &mut WorkbenchState| s.retranslate_active_page())
+        .build(k)
+        .key("retranslate-page");
+
+    let apply_btn = Button::new("应用重绘")
+        .icon(&oc::CHECK)
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut WorkbenchState| s.apply_edits_and_rerender())
+        .build(k)
+        .key("apply-rerender");
+
+    let header = row()
+        .key("inspector-header")
+        .w_full()
+        .h(TOOLBAR_HEIGHT)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(text("气泡校对").font(k.ty.ui_medium).color(c.text_base))
+        .child(Badge::new(format!("{bubble_count}")).variant(BadgeVariant::Subtle).build(k))
+        .child(spacer())
+        .child(retranslate_btn)
+        .child(apply_btn);
+
+    let mut list = col().key("bubble-list").w_full().padding(10.0).gap(8.0);
     if let Some(page) = state.project.pages.get(state.selected_page) {
         let mut ordered = page.bubbles.clone();
         ordered.sort_by_key(|b| b.reading_order);
 
         if ordered.is_empty() {
-            list = list.child(
-                text("当前页尚未检测到气泡，启动流水线后将自动填充。")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
-                    .wrap(),
-            );
+            let empty = Card::new()
+                .title("当前页暂无识别框", None)
+                .description("可点击顶部“开始翻译”全自动处理，或用单步“1 气泡”测试检测阈值。")
+                .build(k)
+                .key("empty-inspector-card");
+            list = list.child(empty);
         } else {
             for bubble in ordered {
-                let bid = bubble.id;
-                let edit_ref = state.bubble_edits.iter().find(|e| e.bubble_id == bid);
-                let kind_tag = WorkbenchState::bubble_kind_label(bubble.kind);
-                let orient_tag = match bubble.layout_override {
-                    Some(manga_core::TextOrientation::Vertical) => "竖排(手动)",
-                    Some(manga_core::TextOrientation::Horizontal) => "横排(手动)",
-                    None => "竖/横自动",
-                };
-
-                let valid_confs: Vec<f32> = bubble
-                    .lines
-                    .iter()
-                    .filter(|l| !l.is_furigana && !l.text_ja.is_empty())
-                    .map(|l| l.confidence)
-                    .collect();
-                let conf_badge = if valid_confs.is_empty() {
-                    String::new()
-                } else {
-                    let avg = valid_confs.iter().sum::<f32>() / valid_confs.len() as f32;
-                    format!(" · {:.0}%", avg * 100.0)
-                };
-
-                let mut card = col()
-                    .key(format!("bubble-card-{bid}"))
-                    .w_full()
-                    .padding(space::S2)
-                    .gap(6.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .center_y()
-                            .child(
-                                text(format!("#{} · {kind_tag}{conf_badge}", bubble.reading_order + 1))
-                                    .font(type_::LABEL)
-                                    .color(accent),
-                            )
-                            .child(
-                                action_btn(&format!("orient-{bid}"), orient_tag, t.control_off, t.text_secondary)
-                                    .on_press(move |s: &mut WorkbenchState| s.toggle_bubble_orientation(bid)),
-                            ),
-                    )
-                    .child(
-                        text(format!("日文：{}", if bubble.source_ja.is_empty() { "（未识别）" } else { &bubble.source_ja }))
-                            .font(type_::BODY)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    );
-
-                if let Some(entry) = edit_ref {
-                    let field = text_input(&entry.edit_zh, type_::BODY)
-                        .key(format!("bubble-zh-{bid}"))
-                        .label(format!("气泡 {} 译文", bubble.reading_order + 1))
-                        .placeholder("输入中文译文…", t.text_secondary)
-                        .w_full()
-                        .h(34.0)
-                        .px(8.0)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .color(t.text)
-                        .on_edit(move |s: &mut WorkbenchState| {
-                            if let Some(entry) = s.bubble_edits.iter_mut().find(|e| e.bubble_id == bid) {
-                                &mut entry.edit_zh
-                            } else {
-                                &mut s.scratch_edit
-                            }
-                        })
-                        .on_submit(|s: &mut WorkbenchState, _| s.apply_edits_and_rerender());
-                    card = card.child(field);
-                }
-
-                list = list.child(card);
+                list = list.child(build_bubble_card(state, &bubble, k));
             }
         }
     }
 
     col()
         .key("right-inspector")
-        .w(320.0)
+        .w_full()
         .h_full()
         .min_h(0.0)
-        .padding(space::S2)
-        .gap(space::S2)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text("气泡识别与校对").font(type_::TITLE).color(t.text))
-                .child(row().gap(6.0).child(retranslate_btn).child(apply_btn)),
-        )
+        .fill(c.bg_deep)
+        .child(header)
+        .child(Divider::horizontal().build(k))
         .child(
             list.scroll(ScrollSpec { stick_bottom: false })
                 .grow(1.0)
@@ -665,15 +731,82 @@ fn right_inspector(state: &WorkbenchState, t: Theme, accent: Color) -> El {
         )
 }
 
-fn action_btn(key: &str, label: &str, fill: Color, fg: Color) -> El {
-    el().key(key.to_string())
-        .role("button")
-        .label(label.to_string())
-        .focusable(true)
-        .h(30.0)
-        .px(10.0)
-        .center()
-        .radius(radius::SM)
-        .fill(fill)
-        .child(text(label.to_string()).font(type_::LABEL).color(fg))
+fn build_bubble_card(state: &WorkbenchState, bubble: &manga_core::BubbleRegion, k: &Kit) -> El {
+    let c = &k.c;
+    let bid = bubble.id;
+    let edit_ref = state.bubble_edits.iter().find(|e| e.bubble_id == bid);
+    let kind_tag = WorkbenchState::bubble_kind_label(bubble.kind);
+    let orient_tag = match bubble.layout_override {
+        Some(TextOrientation::Vertical) => "竖排",
+        Some(TextOrientation::Horizontal) => "横排",
+        None => "自动排",
+    };
+
+    let valid_confs: Vec<f32> = bubble
+        .lines
+        .iter()
+        .filter(|l| !l.is_furigana && !l.text_ja.is_empty())
+        .map(|l| l.confidence)
+        .collect();
+
+    let mut meta_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(text(format!("#{}", bubble.reading_order + 1)).font(k.ty.mono).color(c.text_base))
+        .child(
+            Badge::new(kind_tag)
+                .variant(if bubble.kind == BubbleKind::Speech { BadgeVariant::Neutral } else { BadgeVariant::Subtle })
+                .build(k),
+        );
+
+    if !valid_confs.is_empty() {
+        let avg = valid_confs.iter().sum::<f32>() / valid_confs.len() as f32;
+        let pct = (avg * 100.0).round() as u32;
+        meta_row = meta_row.child(Badge::new(format!("{pct}%")).variant(BadgeVariant::Subtle).build(k));
+    }
+
+    meta_row = meta_row.child(spacer()).child(
+        Button::new(orient_tag)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("切换竖排 / 横排 / 自动")
+            .on_press(move |s: &mut WorkbenchState| s.toggle_bubble_orientation(bid))
+            .build(k)
+            .key(format!("orient-{bid}")),
+    );
+
+    let ja_line = if bubble.source_ja.is_empty() { "（未识别文本）" } else { bubble.source_ja.as_str() };
+    let mut card = col()
+        .key(format!("bubble-card-{bid}"))
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(0.5, c.border_base)
+        .child(meta_row)
+        .child(text(ja_line).font(k.ty.small).color(c.text_muted).wrap());
+
+    if let Some(entry) = edit_ref {
+        let field = TextInput::new(&entry.edit_zh)
+            .label(format!("气泡 {} 译文", bubble.reading_order + 1))
+            .placeholder("输入中文译文…")
+            .width(None)
+            .height(30.0)
+            .text_style(k.ty.small)
+            .on_edit(move |s: &mut WorkbenchState| {
+                if let Some(entry) = s.bubble_edits.iter_mut().find(|e| e.bubble_id == bid) {
+                    &mut entry.edit_zh
+                } else {
+                    &mut s.scratch_edit
+                }
+            })
+            .on_submit(|s: &mut WorkbenchState, _| s.apply_edits_and_rerender())
+            .build(k)
+            .key(format!("bubble-zh-{bid}"));
+        card = card.child(field);
+    }
+
+    card
 }

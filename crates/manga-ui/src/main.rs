@@ -13,7 +13,10 @@ use state::WorkbenchState;
 fn main() {
     let spec = AppSpec::<WorkbenchState> {
         scenes: &[("demo", |s| s.load_demo_scene())],
-        ..AppSpec::new("Ranga · 日漫自动翻译工作台", (1380.0, 880.0), WorkbenchState::default, views::build_view)
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        on_key: Some(views::on_key),
+        ..AppSpec::new("Ranga · 日漫自动翻译工作台", (1400.0, 900.0), WorkbenchState::default, views::build_view)
     };
     let app = App::new(spec);
     let handle = app.handle();

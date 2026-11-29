@@ -24,6 +24,8 @@ manga-pipeline = { path = "crates/manga-pipeline" }
 
 # Pin anomalyco/rune to verified dev revision 867997266a7330d1677a94900024c82fb67984ec.
 rune = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec", features = ["native-file-dialog", "segmenter-dictionaries", "tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec" }
 
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }

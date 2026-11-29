@@ -15,4 +15,6 @@ manga-translate = { workspace = true }
 manga-typeset = { workspace = true }
 manga-vision = { workspace = true }
 rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-theme-opencode = { workspace = true }
 serde_json = { workspace = true }
