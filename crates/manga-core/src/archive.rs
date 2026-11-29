@@ -107,8 +107,48 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
     &digits[i..]
 }
 
+/// Progress update emitted while importing or exporting manga pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub current_item: String,
+}
+
+/// Sanitizes a filename or stem so it is safe on Windows and POSIX filesystems.
+#[must_use]
+pub fn sanitize_filename_component(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        "manga".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Imports manga pages from a single image, folder, `.zip`, or `.cbz` into `work_source_dir`.
 pub fn import_source(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+    import_source_with_progress(input, work_source_dir, |_| {})
+}
+
+/// Imports manga pages into `work_source_dir` while reporting per-page progress.
+pub fn import_source_with_progress<F>(
+    input: &Path,
+    work_source_dir: &Path,
+    mut on_progress: F,
+) -> Result<Vec<PageDocument>, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
     if !input.exists() {
         return Err(CoreError::EmptyInput(input.to_path_buf()));
     }
@@ -140,15 +180,15 @@ pub fn import_source(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDoc
     })?;
 
     let mut pages = if input.is_dir() {
-        import_directory(input, work_source_dir)?
+        import_directory(input, work_source_dir, &mut on_progress)?
     } else {
         let ext = input
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         match ext.as_deref() {
-            Some("zip" | "cbz") => import_zip(input, work_source_dir)?,
-            _ => import_single_image(input, work_source_dir)?,
+            Some("zip" | "cbz") => import_zip(input, work_source_dir, &mut on_progress)?,
+            _ => import_single_image(input, work_source_dir, &mut on_progress)?,
         }
     };
 
@@ -163,7 +203,14 @@ pub fn import_source(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDoc
     Ok(pages)
 }
 
-fn import_single_image(input: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+fn import_single_image<F>(
+    input: &Path,
+    work_source_dir: &Path,
+    on_progress: &mut F,
+) -> Result<Vec<PageDocument>, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
     let name = input
         .file_name()
         .map_or_else(|| "page_0001.png".to_string(), |n| n.to_string_lossy().into_owned());
@@ -176,6 +223,11 @@ fn import_single_image(input: &Path, work_source_dir: &Path) -> Result<Vec<PageD
         path: dest.clone(),
         source,
     })?;
+    on_progress(ImportProgress {
+        completed: 1,
+        total: 1,
+        current_item: name.clone(),
+    });
     Ok(vec![PageDocument {
         index: 0,
         name,
@@ -187,10 +239,18 @@ fn import_single_image(input: &Path, work_source_dir: &Path) -> Result<Vec<PageD
     }])
 }
 
-fn import_directory(root: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+fn import_directory<F>(
+    root: &Path,
+    work_source_dir: &Path,
+    on_progress: &mut F,
+) -> Result<Vec<PageDocument>, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
     let mut files = Vec::new();
     collect_images_recursive(root, root, &mut files)?;
-    let mut pages = Vec::with_capacity(files.len());
+    let total = files.len();
+    let mut pages = Vec::with_capacity(total);
     for (idx, (rel_name, full_path)) in files.into_iter().enumerate() {
         let dest = work_source_dir.join(format!("{idx:04}_{}", sanitize_flat_name(&rel_name)));
         std::fs::copy(&full_path, &dest).map_err(|source| CoreError::Io {
@@ -203,12 +263,17 @@ fn import_directory(root: &Path, work_source_dir: &Path) -> Result<Vec<PageDocum
         })?;
         pages.push(PageDocument {
             index: idx,
-            name: rel_name,
+            name: rel_name.clone(),
             width,
             height,
             stage: PageStage::Pending,
             source_image_path: dest,
             ..PageDocument::default()
+        });
+        on_progress(ImportProgress {
+            completed: idx + 1,
+            total,
+            current_item: rel_name,
         });
     }
     Ok(pages)
@@ -243,13 +308,31 @@ fn collect_images_recursive(
     Ok(())
 }
 
-fn import_zip(archive_path: &Path, work_source_dir: &Path) -> Result<Vec<PageDocument>, CoreError> {
+fn is_archive_image_entry(raw_name: &str) -> bool {
+    let normalized = raw_name.replace('\\', "/");
+    !normalized.ends_with('/')
+        && !normalized.starts_with("__MACOSX/")
+        && is_supported_image(Path::new(&normalized))
+}
+
+fn import_zip<F>(
+    archive_path: &Path,
+    work_source_dir: &Path,
+    on_progress: &mut F,
+) -> Result<Vec<PageDocument>, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
     let file = File::open(archive_path).map_err(|source| CoreError::Io {
         path: archive_path.to_path_buf(),
         source,
     })?;
     let mut archive = ZipArchive::new(BufReader::new(file))?;
-    let mut pages = Vec::new();
+    let total_images = (0..archive.len())
+        .filter_map(|idx| archive.name_for_index(idx).and_then(Result::ok))
+        .filter(|name| is_archive_image_entry(name))
+        .count();
+    let mut pages = Vec::with_capacity(total_images);
     let mut buffer = Vec::new();
 
     for i in 0..archive.len() {
@@ -281,12 +364,17 @@ fn import_zip(archive_path: &Path, work_source_dir: &Path) -> Result<Vec<PageDoc
         })?;
         pages.push(PageDocument {
             index: pages.len(),
-            name: raw_name,
+            name: raw_name.clone(),
             width,
             height,
             stage: PageStage::Pending,
             source_image_path: dest,
             ..PageDocument::default()
+        });
+        on_progress(ImportProgress {
+            completed: pages.len(),
+            total: total_images,
+            current_item: raw_name,
         });
     }
     Ok(pages)
@@ -308,74 +396,159 @@ pub fn export_pages(
     output_path: &Path,
     format: ArchiveFormat,
 ) -> Result<usize, CoreError> {
+    export_pages_with_progress(pages, output_path, format, |_| {})
+}
+
+/// Exports translated (or best-available) pages while reporting per-page progress.
+pub fn export_pages_with_progress<F>(
+    pages: &[PageDocument],
+    output_path: &Path,
+    format: ArchiveFormat,
+    mut on_progress: F,
+) -> Result<usize, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
+    if pages.is_empty() {
+        return Err(CoreError::EmptyInput(output_path.to_path_buf()));
+    }
     match format {
-        ArchiveFormat::Folder => export_folder(pages, output_path),
-        ArchiveFormat::Zip | ArchiveFormat::Cbz => export_zip(pages, output_path),
+        ArchiveFormat::Folder => export_folder(pages, output_path, &mut on_progress),
+        ArchiveFormat::Zip | ArchiveFormat::Cbz => export_zip(pages, output_path, &mut on_progress),
     }
 }
 
-fn best_page_artifact(page: &PageDocument) -> &Path {
-    page.rendered_image_path
+fn best_page_artifact(page: &PageDocument) -> PathBuf {
+    let raw = page
+        .rendered_image_path
         .as_deref()
         .or(page.inpainted_image_path.as_deref())
-        .unwrap_or(&page.source_image_path)
+        .unwrap_or(&page.source_image_path);
+    crate::resolve_path_from_root(raw)
 }
 
 fn export_entry_name(index: usize, page: &PageDocument, src_file: &Path) -> String {
     let ext = src_file
         .extension()
         .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
         .unwrap_or("png");
     let stem = Path::new(&page.name)
         .file_stem()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or("page");
     format!("{:04}_{}.{}", index + 1, sanitize_flat_name(stem), ext)
 }
 
-fn export_folder(pages: &[PageDocument], output_dir: &Path) -> Result<usize, CoreError> {
+fn export_folder<F>(
+    pages: &[PageDocument],
+    output_dir: &Path,
+    on_progress: &mut F,
+) -> Result<usize, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
     std::fs::create_dir_all(output_dir).map_err(|source| CoreError::Io {
         path: output_dir.to_path_buf(),
         source,
     })?;
+    let total = pages.len();
     let mut count = 0;
     for (idx, page) in pages.iter().enumerate() {
         let src = best_page_artifact(page);
-        let dest = output_dir.join(export_entry_name(idx, page, src));
-        std::fs::copy(src, &dest).map_err(|source| CoreError::Io { path: dest, source })?;
+        let entry_name = export_entry_name(idx, page, &src);
+        let dest = output_dir.join(&entry_name);
+        std::fs::copy(&src, &dest).map_err(|source| CoreError::Io { path: dest, source })?;
         count += 1;
+        on_progress(ImportProgress {
+            completed: count,
+            total,
+            current_item: entry_name,
+        });
     }
     Ok(count)
 }
 
-fn export_zip(pages: &[PageDocument], output_file: &Path) -> Result<usize, CoreError> {
-    if let Some(parent) = output_file.parent() {
+fn export_zip<F>(
+    pages: &[PageDocument],
+    output_file: &Path,
+    on_progress: &mut F,
+) -> Result<usize, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
+    if let Some(parent) = output_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
     }
-    let file = File::create(output_file).map_err(|source| CoreError::Io {
-        path: output_file.to_path_buf(),
-        source,
-    })?;
-    let mut writer = ZipWriter::new(BufWriter::new(file));
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let mut count = 0;
-    for (idx, page) in pages.iter().enumerate() {
-        let src = best_page_artifact(page);
-        let entry_name = export_entry_name(idx, page, src);
-        let bytes = std::fs::read(src).map_err(|source| CoreError::Io {
-            path: src.to_path_buf(),
+
+    let tmp_name = format!(
+        ".{}.tmp",
+        output_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.cbz")
+    );
+    let tmp_file = match output_file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> Result<usize, CoreError> {
+        let file = File::create(&tmp_file).map_err(|source| CoreError::Io {
+            path: tmp_file.clone(),
             source,
         })?;
-        writer.start_file(entry_name, options)?;
-        writer.write_all(&bytes).map_err(|source| CoreError::Io {
+        let mut writer = ZipWriter::new(BufWriter::new(file));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let total = pages.len();
+        let mut count = 0;
+        for (idx, page) in pages.iter().enumerate() {
+            let src = best_page_artifact(page);
+            let entry_name = export_entry_name(idx, page, &src);
+            let bytes = std::fs::read(&src).map_err(|source| CoreError::Io {
+                path: src.clone(),
+                source,
+            })?;
+            writer.start_file(&entry_name, options)?;
+            writer.write_all(&bytes).map_err(|source| CoreError::Io {
+                path: tmp_file.clone(),
+                source,
+            })?;
+            count += 1;
+            on_progress(ImportProgress {
+                completed: count,
+                total,
+                current_item: entry_name,
+            });
+        }
+        let mut buf = writer.finish()?;
+        buf.flush().map_err(|source| CoreError::Io {
+            path: tmp_file.clone(),
+            source,
+        })?;
+        Ok(count)
+    })();
+
+    let count = match write_res {
+        Ok(count) => count,
+        Err(err) => {
+            std::fs::remove_file(&tmp_file).ok();
+            return Err(err);
+        }
+    };
+
+    if let Err(source) = std::fs::rename(&tmp_file, output_file) {
+        std::fs::remove_file(&tmp_file).ok();
+        return Err(CoreError::Io {
             path: output_file.to_path_buf(),
             source,
-        })?;
-        count += 1;
+        });
     }
-    writer.finish()?;
     Ok(count)
 }

@@ -19,6 +19,8 @@ use rune::Pixels;
 use rune::TextEdit;
 use rune_kit::shell::PaneState;
 
+type RgbaBuffer = (u32, u32, Vec<u8>);
+
 /// Which visual layer the center canvas displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PreviewMode {
@@ -118,6 +120,12 @@ pub struct WorkbenchState {
     pub auto_follow: bool,
     pub running: bool,
     pub retranslating: bool,
+    pub importing: bool,
+    pub exporting: bool,
+    pub transfer_loaded: usize,
+    pub transfer_total: usize,
+    pub transfer_target_name: String,
+    pub transfer_current_item: String,
     pub cancel_flag: Arc<AtomicBool>,
     pub status_line: String,
     pub current_stage_label: String,
@@ -185,6 +193,12 @@ impl WorkbenchState {
             auto_follow: true,
             running: false,
             retranslating: false,
+            importing: false,
+            exporting: false,
+            transfer_loaded: 0,
+            transfer_total: 0,
+            transfer_target_name: String::new(),
+            transfer_current_item: String::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             status_line: "拖入 .cbz / .zip / 图片或文件夹，点击“开始全自动翻译”即可流水线处理".to_string(),
             current_stage_label: "待命".to_string(),
@@ -208,6 +222,45 @@ impl WorkbenchState {
         }
     }
 
+    /// Returns whether any pipeline, translation, import, or export task is currently active.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.running || self.retranslating || self.importing || self.exporting
+    }
+
+    /// Returns the normalized progress fraction (`0.0..=1.0`) for an active import or export.
+    #[must_use]
+    pub fn transfer_progress(&self) -> Option<f32> {
+        if self.transfer_total == 0 {
+            None
+        } else {
+            Some((self.transfer_loaded as f32 / self.transfer_total as f32).clamp(0.0, 1.0))
+        }
+    }
+
+    /// Returns a filesystem-safe default archive filename for the current project.
+    #[must_use]
+    pub fn default_export_filename(&self) -> String {
+        format!(
+            "{}_zh.cbz",
+            manga_core::sanitize_filename_component(&self.project.title)
+        )
+    }
+
+    /// Ensures archive exports always target `.cbz` or `.zip` even if the dialog omitted an extension.
+    #[must_use]
+    pub fn normalize_archive_export_path(path: &Path) -> (PathBuf, ArchiveFormat) {
+        match ArchiveFormat::from_output_path(path) {
+            ArchiveFormat::Cbz => (path.to_path_buf(), ArchiveFormat::Cbz),
+            ArchiveFormat::Zip => (path.to_path_buf(), ArchiveFormat::Zip),
+            ArchiveFormat::Folder => {
+                let mut os = path.as_os_str().to_os_string();
+                os.push(".cbz");
+                (PathBuf::from(os), ArchiveFormat::Cbz)
+            }
+        }
+    }
+
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).
     pub fn load_demo_scene(&mut self) {
         let root = manga_core::resolve_project_root();
@@ -227,7 +280,7 @@ impl WorkbenchState {
         }
         let sample_cbz = root.join("artifacts").join("fixtures").join("sample_manga.cbz");
         if sample_cbz.is_file() {
-            self.import_input_path(&sample_cbz);
+            self.import_input_path_sync(&sample_cbz);
         }
     }
 
@@ -240,10 +293,245 @@ impl WorkbenchState {
             self.import_input_path(&paths[0]);
             return;
         }
-        if self.running || self.retranslating {
-            self.status_line = "流水线正在运行，请先等待完成或停止再导入".to_string();
+        if self.is_busy() {
+            self.status_line = "当前有任务正在运行，请先等待完成后再导入".to_string();
             return;
         }
+
+        let target_name = format!("{} 个文件", paths.len());
+        let Some(handle) = self.handle.clone() else {
+            self.import_dropped_paths_sync(paths);
+            return;
+        };
+
+        let work_source = self.project.config.work_dir.join("source");
+        let paths_owned = paths.to_vec();
+        self.begin_import_state(target_name.clone(), "正在批量载入漫画");
+
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(Vec<PageDocument>, Option<RgbaBuffer>), String> {
+                if work_source.exists() {
+                    std::fs::remove_dir_all(&work_source)
+                        .map_err(|err| format!("清理工作区失败：{err}"))?;
+                }
+                std::fs::create_dir_all(&work_source)
+                    .map_err(|err| format!("创建工作区失败：{err}"))?;
+
+                let total_batches = paths_owned.len();
+                let mut all_pages = Vec::new();
+                let mut last_push = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+
+                for (i, path) in paths_owned.iter().enumerate() {
+                    let sub = work_source.join(format!("batch_{i:03}"));
+                    let item_name = path
+                        .file_name()
+                        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    if last_push.elapsed() >= std::time::Duration::from_millis(80) || i + 1 == total_batches {
+                        last_push = std::time::Instant::now();
+                        let h = handle.clone();
+                        let item_label = item_name.clone();
+                        h.update(move |state, tx| {
+                            state.transfer_loaded = i + 1;
+                            state.transfer_total = total_batches;
+                            state.transfer_current_item = item_label.clone();
+                            state.status_line = format!("正在批量载入（{}/{}）：{item_label}…", i + 1, total_batches);
+                            tx.instant();
+                        });
+                    }
+                    if let Ok(mut pages) = manga_core::import_source(path, &sub) {
+                        all_pages.append(&mut pages);
+                    }
+                }
+                if all_pages.is_empty() {
+                    return Err("拖入的文件中未找到支持的漫画或压缩包".to_string());
+                }
+                all_pages.sort_by(|a, b| manga_core::natural_cmp(&a.name, &b.name));
+                for (idx, p) in all_pages.iter_mut().enumerate() {
+                    p.index = idx;
+                }
+                let first_rgba = all_pages
+                    .first()
+                    .and_then(|p| read_rgba_off_thread(&p.source_image_path));
+                Ok((all_pages, first_rgba))
+            })();
+
+            handle.update(move |state, tx| {
+                match res {
+                    Ok((pages, first_rgba)) => {
+                        state.finish_import_success(
+                            "批量漫画工程".to_string(),
+                            paths_owned[0].clone(),
+                            pages,
+                            first_rgba,
+                            None,
+                        );
+                    }
+                    Err(msg) => {
+                        state.finish_import_error(msg);
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Imports a `.cbz`, `.zip`, folder, or single image into the workbench.
+    pub fn import_input_path(&mut self, path: &Path) {
+        if self.is_busy() {
+            self.status_line = "当前有任务正在运行，请先停止再导入新漫画".to_string();
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.import_input_path_sync(path);
+            return;
+        };
+
+        let target_name = path
+            .file_name()
+            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let verb = import_action_verb(path);
+        self.begin_import_state(target_name.clone(), verb);
+
+        let input_path = path.to_path_buf();
+        let work_source = self.project.config.work_dir.join("source");
+
+        std::thread::spawn(move || {
+            let mut last_push = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+
+            let res = manga_core::import_source_with_progress(&input_path, &work_source, |p| {
+                let due = p.completed == 1
+                    || (p.total > 0 && p.completed == p.total)
+                    || last_push.elapsed() >= std::time::Duration::from_millis(80);
+                if !due {
+                    return;
+                }
+                last_push = std::time::Instant::now();
+                let h = handle.clone();
+                let target = target_name.clone();
+                h.update(move |state, tx| {
+                    state.transfer_loaded = p.completed;
+                    state.transfer_total = p.total;
+                    state.transfer_current_item = p.current_item.clone();
+                    state.status_line = if p.total > 0 {
+                        format!("{verb} {target}（{}/{} 页）…", p.completed, p.total)
+                    } else {
+                        format!("{verb} {target}…")
+                    };
+                    tx.instant();
+                });
+            })
+            .map(|pages| {
+                let first_rgba = pages
+                    .first()
+                    .and_then(|p| read_rgba_off_thread(&p.source_image_path));
+                (pages, first_rgba)
+            });
+
+            handle.update(move |state, tx| {
+                match res {
+                    Ok((pages, first_rgba)) => {
+                        let title = input_path
+                            .file_stem()
+                            .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
+                        let display_path = input_path.display().to_string();
+                        state.finish_import_success(
+                            title,
+                            input_path,
+                            pages,
+                            first_rgba,
+                            Some(display_path),
+                        );
+                    }
+                    Err(err) => {
+                        state.finish_import_error(format!("导入失败：{err}"));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn begin_import_state(&mut self, target_name: String, verb: &str) {
+        self.importing = true;
+        self.transfer_loaded = 0;
+        self.transfer_total = 0;
+        self.transfer_target_name = target_name.clone();
+        self.transfer_current_item.clear();
+        self.current_stage_label = "正在载入…".to_string();
+        self.status_line = format!("{verb}：{target_name}…");
+    }
+
+    fn finish_import_success(
+        &mut self,
+        title: String,
+        input_path: PathBuf,
+        pages: Vec<PageDocument>,
+        first_rgba: Option<RgbaBuffer>,
+        display_label: Option<String>,
+    ) {
+        let count = pages.len();
+        self.importing = false;
+        self.transfer_loaded = 0;
+        self.transfer_total = 0;
+        self.transfer_target_name.clear();
+        self.transfer_current_item.clear();
+        self.project.title = title;
+        self.project.input_path = Some(input_path);
+        self.project.pages = pages;
+        self.selected_page = 0;
+        self.selected_bubble = 0;
+        self.preview_mode = PreviewMode::BestResult;
+        self.current_stage_label = "已导入".to_string();
+        self.status_line = match display_label {
+            Some(label) => format!("已导入 {label}（共 {count} 页），点击“开始翻译”"),
+            None => format!("已导入 {count} 页漫画，点击“开始翻译”"),
+        };
+        self.sync_bubble_edits();
+        if let Some((w, h, rgba)) = first_rgba {
+            self.original_pixels.set(w, h, rgba.clone());
+            self.stage_pixels.set(w, h, rgba);
+        } else {
+            self.refresh_active_previews();
+        }
+    }
+
+    fn finish_import_error(&mut self, message: String) {
+        self.importing = false;
+        self.transfer_loaded = 0;
+        self.transfer_total = 0;
+        self.transfer_target_name.clear();
+        self.transfer_current_item.clear();
+        self.current_stage_label = "导入失败".to_string();
+        self.status_line = message;
+    }
+
+    fn import_input_path_sync(&mut self, path: &Path) {
+        let work_source = self.project.config.work_dir.join("source");
+        match manga_core::import_source(path, &work_source) {
+            Ok(pages) => {
+                let title = path
+                    .file_stem()
+                    .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
+                let display_path = path.display().to_string();
+                self.finish_import_success(
+                    title,
+                    path.to_path_buf(),
+                    pages,
+                    None,
+                    Some(display_path),
+                );
+            }
+            Err(err) => {
+                self.finish_import_error(format!("导入失败：{err}"));
+            }
+        }
+    }
+
+    fn import_dropped_paths_sync(&mut self, paths: &[PathBuf]) {
         let work_source = self.project.config.work_dir.join("source");
         if work_source.exists()
             && let Err(err) = std::fs::remove_dir_all(&work_source)
@@ -270,49 +558,18 @@ impl WorkbenchState {
         for (idx, p) in all_pages.iter_mut().enumerate() {
             p.index = idx;
         }
-        let count = all_pages.len();
-        self.project.title = "批量漫画工程".to_string();
-        self.project.input_path = Some(paths[0].clone());
-        self.project.pages = all_pages;
-        self.selected_page = 0;
-        self.selected_bubble = 0;
-        self.current_stage_label = "已导入".to_string();
-        self.status_line = format!("已导入 {count} 页漫画，点击“开始全自动翻译”");
-        self.sync_bubble_edits();
-        self.refresh_active_previews();
-    }
-
-    /// Imports a `.cbz`, `.zip`, folder, or single image into the workbench.
-    pub fn import_input_path(&mut self, path: &Path) {
-        if self.running || self.retranslating {
-            self.status_line = "流水线正在运行，请先停止再导入新漫画".to_string();
-            return;
-        }
-        let work_source = self.project.config.work_dir.join("source");
-        match manga_core::import_source(path, &work_source) {
-            Ok(pages) => {
-                let count = pages.len();
-                self.project.title = path
-                    .file_stem()
-                    .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
-                self.project.input_path = Some(path.to_path_buf());
-                self.project.pages = pages;
-                self.selected_page = 0;
-                self.selected_bubble = 0;
-                self.current_stage_label = "已导入".to_string();
-                self.status_line = format!("已导入 {}（共 {count} 页），点击“开始全自动翻译”", path.display());
-                self.sync_bubble_edits();
-                self.refresh_active_previews();
-            }
-            Err(err) => {
-                self.status_line = format!("导入失败：{err}");
-            }
-        }
+        self.finish_import_success(
+            "批量漫画工程".to_string(),
+            paths[0].clone(),
+            all_pages,
+            None,
+            None,
+        );
     }
 
     /// Unloads the current manga and keeps engine settings and files on disk.
     pub fn close_manga(&mut self) {
-        if self.running || self.retranslating {
+        if self.is_busy() {
             return;
         }
         self.project.title = "未命名漫画工程".to_string();
@@ -331,7 +588,7 @@ impl WorkbenchState {
 
     /// Starts the automated 6-stage pipeline on a background thread with live UI updates.
     pub fn start_auto_pipeline(&mut self) {
-        if self.running {
+        if self.is_busy() {
             return;
         }
         if self.project.pages.is_empty() {
@@ -470,6 +727,9 @@ impl WorkbenchState {
 
     /// Selects a page from the left queue and updates both original and stage previews.
     pub fn select_page(&mut self, index: usize) {
+        if self.importing {
+            return;
+        }
         if index < self.project.pages.len() {
             self.selected_page = index;
             self.selected_bubble = 0;
@@ -486,8 +746,8 @@ impl WorkbenchState {
 
     /// Commits edited Chinese text for bubbles on the active page and re-renders immediately.
     pub fn apply_edits_and_rerender(&mut self) {
-        if self.running || self.retranslating {
-            self.status_line = "流水线运行期间暂不可修改嵌字，请等待当前步骤完成".to_string();
+        if self.is_busy() {
+            self.status_line = "当前有任务正在运行，请等待完成后再修改嵌字".to_string();
             return;
         }
         let idx = self.selected_page;
@@ -518,6 +778,10 @@ impl WorkbenchState {
 
     /// Toggles vertical vs horizontal typesetting override for one bubble and re-renders.
     pub fn toggle_bubble_orientation(&mut self, bubble_id: usize) {
+        if self.is_busy() {
+            self.status_line = "当前有任务正在运行，请等待完成后再修改排版".to_string();
+            return;
+        }
         let idx = self.selected_page;
         if let Some(page) = self.project.pages.get_mut(idx)
             && let Some(bubble) = page.bubbles.iter_mut().find(|b| b.id == bubble_id)
@@ -540,8 +804,8 @@ impl WorkbenchState {
 
     /// Re-translates only the active page using the currently selected local or remote backend.
     pub fn retranslate_active_page(&mut self) {
-        if self.running || self.retranslating {
-            self.status_line = "当前已有翻译任务正在运行，请等待完成".to_string();
+        if self.is_busy() {
+            self.status_line = "当前已有任务正在运行，请等待完成".to_string();
             return;
         }
         self.apply_engine_settings();
@@ -596,23 +860,90 @@ impl WorkbenchState {
 
     /// Exports all translated pages to `.cbz`, `.zip`, or a folder.
     pub fn export_to_path(&mut self, output: &Path, fmt: ArchiveFormat) {
+        if self.is_busy() {
+            self.status_line = "当前有任务正在运行，请等待完成后再导出".to_string();
+            return;
+        }
         if self.project.pages.is_empty() {
             self.status_line = "没有可导出的页面".to_string();
             return;
         }
-        match manga_core::export_pages(&self.project.pages, output, fmt) {
-            Ok(written) => {
-                self.status_line = format!("成功导出 {written} 页到 {}", output.display());
+
+        let Some(handle) = self.handle.clone() else {
+            match manga_core::export_pages(&self.project.pages, output, fmt) {
+                Ok(written) => {
+                    self.status_line = format!("成功导出 {written} 页到 {}", output.display());
+                }
+                Err(err) => {
+                    self.status_line = format!("导出失败：{err}");
+                }
             }
-            Err(err) => {
-                self.status_line = format!("导出失败：{err}");
-            }
-        }
+            return;
+        };
+
+        let pages = self.project.pages.clone();
+        let output_buf = output.to_path_buf();
+        let target_name = output
+            .file_name()
+            .map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let total_pages = pages.len();
+
+        self.exporting = true;
+        self.transfer_loaded = 0;
+        self.transfer_total = total_pages;
+        self.transfer_target_name = target_name.clone();
+        self.transfer_current_item.clear();
+        self.current_stage_label = "正在导出…".to_string();
+        self.status_line = format!("正在导出 {target_name}（共 {total_pages} 页）…");
+
+        std::thread::spawn(move || {
+            let mut last_push = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+
+            let res = manga_core::export_pages_with_progress(&pages, &output_buf, fmt, |p| {
+                let due = p.completed == 1
+                    || (p.total > 0 && p.completed == p.total)
+                    || last_push.elapsed() >= std::time::Duration::from_millis(80);
+                if !due {
+                    return;
+                }
+                last_push = std::time::Instant::now();
+                let h = handle.clone();
+                let target = target_name.clone();
+                h.update(move |state, tx| {
+                    state.transfer_loaded = p.completed;
+                    state.transfer_total = p.total;
+                    state.transfer_current_item = p.current_item.clone();
+                    state.status_line = format!("正在导出 {target}（{}/{} 页）…", p.completed, p.total);
+                    tx.instant();
+                });
+            });
+
+            handle.update(move |state, tx| {
+                state.exporting = false;
+                state.transfer_loaded = 0;
+                state.transfer_total = 0;
+                state.transfer_target_name.clear();
+                state.transfer_current_item.clear();
+                match res {
+                    Ok(written) => {
+                        state.current_stage_label = "导出完成".to_string();
+                        state.status_line = format!("成功导出 {written} 页到 {}", output_buf.display());
+                    }
+                    Err(err) => {
+                        state.current_stage_label = "导出失败".to_string();
+                        state.status_line = format!("导出失败：{err}");
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     /// Runs a single isolated pipeline stage on `selected_page` for interactive testing and tuning.
     pub fn run_single_stage_test(&mut self, stage: SingleStage) {
-        if self.running || self.retranslating {
+        if self.is_busy() {
             self.status_line = "当前已有任务正在运行，请等待完成后再测试单步".to_string();
             return;
         }
@@ -833,6 +1164,21 @@ fn read_rgba_off_thread(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, rgba.into_raw()))
+}
+
+fn import_action_verb(path: &Path) -> &'static str {
+    if path.is_dir() {
+        return "正在扫描文件夹";
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("cbz" | "zip") => "正在加载压缩包",
+        _ => "正在载入图片",
+    }
 }
 
 fn push_image_file_to_pixels(path: &Path, pixels: &Pixels) {

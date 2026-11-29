@@ -31,11 +31,13 @@ use rune_kit::Divider;
 use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
+use rune_kit::Loader;
 use rune_kit::Placement;
 use rune_kit::Progress;
 use rune_kit::ProgressCircle;
 use rune_kit::Select;
 use rune_kit::SegmentedControl;
+use rune_kit::Spinner;
 use rune_kit::Switch;
 use rune_kit::TextInput;
 use rune_kit::shell;
@@ -149,9 +151,10 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
         .on_drop_hover(|s: &mut WorkbenchState, over, _| {
             s.drop_hover = over;
         })
-        .on_drop_files(|s: &mut WorkbenchState, paths, _| {
+        .on_drop_files(|s: &mut WorkbenchState, paths, tx| {
             s.drop_hover = false;
             s.import_dropped_paths(paths);
+            tx.instant();
         })
         .child(col().w_full().h_full().child(build_titlebar(k, cx.is_maximized())).child(panes))
         .children(menus)
@@ -229,6 +232,8 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .build(k, menus);
 
     let compact = state.compact_toolbar;
+    let busy = state.is_busy();
+    let can_export = !state.project.pages.is_empty() && !busy;
     let follow_switch = Switch::new(state.auto_follow)
         .web()
         .on_toggle(|s: &mut WorkbenchState| s.auto_follow = !s.auto_follow);
@@ -238,14 +243,29 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .help("跟随处理进度")
         .key("follow-switch");
 
-    let (run_label, run_icon, run_action, run_variant, run_key) = if state.running {
-        ("停止", &oc::STOP, WorkbenchState::stop_pipeline as fn(&mut WorkbenchState), ButtonVariant::Danger, "stop-pipeline")
+    let (run_label, run_icon, run_action, run_variant, run_key, run_disabled) = if state.running {
+        (
+            "停止",
+            &oc::STOP,
+            WorkbenchState::stop_pipeline as fn(&mut WorkbenchState),
+            ButtonVariant::Danger,
+            "stop-pipeline",
+            false,
+        )
     } else {
-        ("开始翻译", &oc::ARROW_RIGHT, WorkbenchState::start_auto_pipeline as fn(&mut WorkbenchState), ButtonVariant::Submit, "start-pipeline")
+        (
+            "开始翻译",
+            &oc::ARROW_RIGHT,
+            WorkbenchState::start_auto_pipeline as fn(&mut WorkbenchState),
+            ButtonVariant::Submit,
+            "start-pipeline",
+            state.importing || state.exporting || state.retranslating,
+        )
     };
     let run_btn = if compact {
         IconButton::new(run_icon)
             .variant(IconButtonVariant::Submit)
+            .disabled(run_disabled)
             .help(run_label)
             .on_press(run_action)
             .build(k)
@@ -254,13 +274,24 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
             .icon(run_icon)
             .variant(run_variant)
             .control_size(ControlSize::Regular)
+            .disabled(run_disabled)
             .on_press(run_action)
             .build(k)
     }
     .key(run_key);
 
     let export = |s: &mut WorkbenchState, tx: &mut Tx| {
-        let default_name = format!("{}_zh.cbz", s.project.title);
+        if s.is_busy() {
+            s.status_line = "当前有任务正在运行，请等待完成后再导出".to_string();
+            tx.instant();
+            return;
+        }
+        if s.project.pages.is_empty() {
+            s.status_line = "没有可导出的页面".to_string();
+            tx.instant();
+            return;
+        }
+        let default_name = s.default_export_filename();
         let opts = FileDialogOptions {
             title: "导出翻译漫画压缩包".to_string(),
             file_name: Some(default_name),
@@ -268,16 +299,31 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         }
         .filter("CBZ 漫画包", &["cbz"])
         .filter("ZIP 压缩包", &["zip"]);
-        tx.save_file(opts, |s: &mut WorkbenchState, res, _| {
-            if let Ok(Some(path)) = res {
-                let fmt = ArchiveFormat::from_output_path(&path);
-                s.export_to_path(&path, fmt);
+        tx.save_file(opts, |s: &mut WorkbenchState, res, tx| {
+            match res {
+                Ok(Some(path)) => {
+                    let (normalized, fmt) = WorkbenchState::normalize_archive_export_path(&path);
+                    s.export_to_path(&normalized, fmt);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.status_line = format!("打开导出保存对话框失败：{err}");
+                    tx.instant();
+                }
             }
         });
     };
-    let export_hint = "导出翻译后的 CBZ / ZIP 漫画包";
+    let export_hint = if state.project.pages.is_empty() {
+        "请先导入漫画后再导出 CBZ / ZIP"
+    } else if busy {
+        "请等待当前任务结束后再导出"
+    } else {
+        "导出翻译后的 CBZ / ZIP 漫画包"
+    };
     let export_archive = if compact {
         IconButton::new(&oc::DOWNLOAD)
+            .disabled(!can_export)
             .help(export_hint)
             .on_press_tx(export)
             .build(k)
@@ -286,6 +332,7 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
             .icon(&oc::DOWNLOAD)
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
+            .disabled(!can_export)
             .help(export_hint)
             .on_press_tx(export)
             .build(k)
@@ -295,15 +342,34 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
     let export_dir = IconButton::new(&oc::FOLDER)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
-        .help("导出 PNG 图片到目录")
-        .on_press_tx(|_: &mut WorkbenchState, tx| {
+        .disabled(!can_export)
+        .help(if can_export { "导出 PNG 图片到目录" } else { export_hint })
+        .on_press_tx(|s: &mut WorkbenchState, tx| {
+            if s.is_busy() {
+                s.status_line = "当前有任务正在运行，请等待完成后再导出".to_string();
+                tx.instant();
+                return;
+            }
+            if s.project.pages.is_empty() {
+                s.status_line = "没有可导出的页面".to_string();
+                tx.instant();
+                return;
+            }
             let opts = FileDialogOptions {
                 title: "选择导出图片目录".to_string(),
                 ..FileDialogOptions::default()
             };
-            tx.open_folder(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.export_to_path(&path, ArchiveFormat::Folder);
+            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| {
+                match res {
+                    Ok(Some(path)) => {
+                        s.export_to_path(&path, ArchiveFormat::Folder);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.status_line = format!("打开目录选择对话框失败：{err}");
+                        tx.instant();
+                    }
                 }
             });
         })
@@ -337,21 +403,34 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
 
 fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
     let c = &k.c;
+    let busy = state.is_busy();
 
     let import_file = Button::new("打开文件")
         .icon(&oc::FILE_DOCUMENT)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
-        .help("导入 .cbz / .zip 漫画包或图片")
-        .on_press_tx(|_: &mut WorkbenchState, tx| {
+        .disabled(busy)
+        .help(if busy { "请等待当前任务完成后再导入" } else { "导入 .cbz / .zip 漫画包或图片" })
+        .on_press_tx(|s: &mut WorkbenchState, tx| {
+            if s.is_busy() {
+                return;
+            }
             let opts = FileDialogOptions {
                 title: "选择漫画压缩包或图片".to_string(),
                 ..FileDialogOptions::default()
             }
             .filter("漫画文件", &["cbz", "zip", "png", "jpg", "jpeg", "webp"]);
-            tx.open_file(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.import_input_path(&path);
+            tx.open_file(opts, |s: &mut WorkbenchState, res, tx| {
+                match res {
+                    Ok(Some(path)) => {
+                        s.import_input_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.status_line = format!("打开文件对话框失败：{err}");
+                        tx.instant();
+                    }
                 }
             });
         })
@@ -363,15 +442,27 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         .icon(&oc::FOLDER)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
-        .help("导入整目录漫画图片")
-        .on_press_tx(|_: &mut WorkbenchState, tx| {
+        .disabled(busy)
+        .help(if busy { "请等待当前任务完成后再导入" } else { "导入整目录漫画图片" })
+        .on_press_tx(|s: &mut WorkbenchState, tx| {
+            if s.is_busy() {
+                return;
+            }
             let opts = FileDialogOptions {
                 title: "选择漫画图片文件夹".to_string(),
                 ..FileDialogOptions::default()
             };
-            tx.open_folder(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    s.import_input_path(&path);
+            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| {
+                match res {
+                    Ok(Some(path)) => {
+                        s.import_input_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.status_line = format!("打开文件夹对话框失败：{err}");
+                        tx.instant();
+                    }
                 }
             });
         })
@@ -388,7 +479,42 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         .row_gap(2.0)
         .header(import_row);
 
-    if state.project.pages.is_empty() {
+    if state.importing {
+        let progress_note = if state.transfer_total > 0 {
+            format!("已解析 {} / {} 页", state.transfer_loaded, state.transfer_total)
+        } else {
+            "正在扫描压缩包目录…".to_string()
+        };
+        let loading_card = col()
+            .key("loading-queue-card")
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_focus)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(Loader::new().size(15.0).color(c.border_focus).build(k))
+                    .child(text("正在加载漫画包").font(k.ty.ui_medium).color(c.text_base)),
+            )
+            .child(
+                text(state.transfer_target_name.as_str())
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(
+                Progress::new(state.transfer_progress())
+                    .label(progress_note)
+                    .show_value()
+                    .build(k),
+            );
+        sb = sb.child(col().w_full().py(4.0).child(loading_card));
+    } else if state.project.pages.is_empty() {
         let empty = Card::new()
             .accent(c.border_focus)
             .title("等待导入漫画", Some(&oc::PHOTO))
@@ -397,7 +523,6 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
             .key("empty-queue-card");
         sb = sb.child(col().w_full().py(4.0).child(empty));
     } else {
-        let busy = state.running || state.retranslating;
         let close = Button::new("关闭漫画")
             .icon(&oc::CLOSE)
             .variant(ButtonVariant::GhostMuted)
@@ -627,8 +752,19 @@ fn tiny_metric_input(
 
 fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
     let c = &k.c;
-    let frac = state.overall_progress();
+    let busy = state.is_busy();
+    let transfer_active = state.importing || state.exporting;
+    let frac = if transfer_active {
+        state.transfer_progress().unwrap_or(0.0)
+    } else {
+        state.overall_progress()
+    };
     let pct = (frac * 100.0).round() as u32;
+    let bar_value = if transfer_active {
+        state.transfer_progress()
+    } else {
+        Some(frac)
+    };
 
     let stage_menu = Select::new("single-stage", &SingleStage::ALL.map(SingleStage::label))
         .label("执行当前页的单步操作")
@@ -637,6 +773,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
         .menu_width(172.0)
         .placement(Placement::BottomStart)
         .step_closed(false)
+        .disabled(busy || state.project.pages.is_empty())
         .open(state.stage_menu_open)
         .on_toggle(|s: &mut WorkbenchState| s.stage_menu_open = !s.stage_menu_open)
         .on_close(|s: &mut WorkbenchState| s.stage_menu_open = false)
@@ -648,6 +785,26 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
         })
         .build(k, menus);
 
+    let mut status_right = row().gap(8.0).center_y().shrink().min_w(0.0);
+    if busy {
+        status_right = status_right.child(Loader::new().size(14.0).color(c.text_muted).build(k));
+    }
+    status_right = status_right.child(
+        text(state.status_line.as_str())
+            .font(k.ty.caption())
+            .color(c.text_muted)
+            .truncate()
+            .shrink(),
+    );
+    if bar_value.is_some() {
+        status_right = status_right
+            .child(ProgressCircle::new(frac).size(13.0).label("总进度").build(k))
+            .child(text(format!("{pct}%")).font(k.ty.mono).color(c.text_muted));
+    }
+    if !state.compact_toolbar {
+        status_right = status_right.child(el().w(72.0).child(Progress::new(bar_value).build(k)));
+    }
+
     let status_bar = row()
         .key("stage-and-status-band")
         .w_full()
@@ -658,29 +815,64 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
         .center_y()
         .gap(12.0)
         .child(stage_menu)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .shrink()
-                .min_w(0.0)
-                .child(
-                    text(state.status_line.as_str())
-                        .font(k.ty.caption())
-                        .color(c.text_muted)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(ProgressCircle::new(frac).size(13.0).label("总进度").build(k))
-                .child(
-                    text(format!("{pct}%"))
-                        .font(k.ty.mono)
-                        .color(c.text_muted),
-                )
-                .children((!state.compact_toolbar).then(|| el().w(72.0).child(Progress::new(Some(frac)).build(k)))),
-        );
+        .child(status_right);
 
-    let viewport = if state.project.pages.is_empty() {
+    let viewport = if state.importing {
+        let detail = if state.transfer_total > 0 {
+            if state.transfer_current_item.is_empty() {
+                format!("正在解析第 {} / {} 页…", state.transfer_loaded, state.transfer_total)
+            } else {
+                format!(
+                    "正在解压第 {} / {} 页 · {}",
+                    state.transfer_loaded, state.transfer_total, state.transfer_current_item
+                )
+            }
+        } else {
+            "正在读取压缩包索引并校验图片页面…".to_string()
+        };
+        let progress_label = if state.transfer_total > 0 {
+            "解析进度"
+        } else {
+            "扫描压缩包中…"
+        };
+        col()
+            .key("loading-canvas")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .padding(24.0)
+            .child(
+                col()
+                    .w_full()
+                    .max_w(400.0)
+                    .padding(24.0)
+                    .gap(14.0)
+                    .center()
+                    .radius(k.radius.lg)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_base)
+                    .child(Spinner::new().size(28.0).color(c.text_base).build(k))
+                    .child(
+                        text(format!("正在加载：{}", state.transfer_target_name))
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base)
+                            .truncate(),
+                    )
+                    .child(
+                        text(detail)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    )
+                    .child(
+                        Progress::new(state.transfer_progress())
+                            .label(progress_label)
+                            .show_value()
+                            .build(k),
+                    ),
+            )
+    } else if state.project.pages.is_empty() {
         col()
             .key("empty-canvas")
             .w_full()
@@ -753,12 +945,15 @@ fn image_pane(key: &str, badge: &str, pixels: &rune::Pixels, k: &Kit) -> El {
 
 fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
     let c = &k.c;
+    let busy = state.is_busy();
+    let has_pages = !state.project.pages.is_empty();
     let bubble_count = state.project.pages.get(state.selected_page).map_or(0, |p| p.bubbles.len());
 
     let retranslate_btn = Button::new("重翻")
         .icon(&oc::REFRESH)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
+        .disabled(busy || !has_pages)
         .help("仅重新翻译当前选中页")
         .on_press(|s: &mut WorkbenchState| s.retranslate_active_page())
         .build(k)
@@ -768,6 +963,7 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         .icon(&oc::CHECK)
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
+        .disabled(busy || !has_pages)
         .on_press(|s: &mut WorkbenchState| s.apply_edits_and_rerender())
         .build(k)
         .key("apply-rerender");

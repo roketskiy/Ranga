@@ -7,9 +7,13 @@ pub mod error;
 pub mod model;
 
 pub use archive::ArchiveFormat;
+pub use archive::ImportProgress;
 pub use archive::export_pages;
+pub use archive::export_pages_with_progress;
 pub use archive::import_source;
+pub use archive::import_source_with_progress;
 pub use archive::natural_cmp;
+pub use archive::sanitize_filename_component;
 pub use error::CoreError;
 pub use model::BubbleKind;
 pub use model::BubbleRegion;
