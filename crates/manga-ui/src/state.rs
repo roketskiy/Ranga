@@ -41,7 +41,7 @@ impl PreviewMode {
         Self::SplitCompare,
     ];
 
-    /// Human-readable Chinese label for segmented tabs.
+    /// Human-readable Chinese label for the preview selector.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -52,23 +52,6 @@ impl PreviewMode {
             Self::Original => "原图",
             Self::SplitCompare => "对比",
         }
-    }
-
-    #[must_use]
-    pub fn index(self) -> usize {
-        match self {
-            Self::BestResult => 0,
-            Self::Final => 1,
-            Self::Inpainted => 2,
-            Self::Overlay => 3,
-            Self::Original => 4,
-            Self::SplitCompare => 5,
-        }
-    }
-
-    #[must_use]
-    pub fn from_index(idx: usize) -> Self {
-        Self::ALL.get(idx).copied().unwrap_or(Self::BestResult)
     }
 }
 
@@ -87,7 +70,7 @@ pub struct BubbleEditEntry {
     pub edit_zh: TextEdit,
 }
 
-/// Which single stage button was triggered for isolated testing on the active page.
+/// Which single stage was selected for isolated testing on the active page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SingleStage {
     Bubbles,
@@ -99,7 +82,16 @@ pub enum SingleStage {
 }
 
 impl SingleStage {
-    /// Human-readable Chinese label for single-stage test buttons.
+    pub const ALL: [Self; 6] = [
+        Self::Bubbles,
+        Self::TextLoc,
+        Self::Ocr,
+        Self::Inpaint,
+        Self::Translate,
+        Self::Typeset,
+    ];
+
+    /// Human-readable Chinese label for the single-stage selector.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -120,6 +112,9 @@ pub struct WorkbenchState {
     pub selected_page: usize,
     pub selected_bubble: usize,
     pub preview_mode: PreviewMode,
+    pub preview_menu_open: bool,
+    pub stage_menu_open: bool,
+    pub compact_toolbar: bool,
     pub auto_follow: bool,
     pub running: bool,
     pub retranslating: bool,
@@ -184,6 +179,9 @@ impl WorkbenchState {
             selected_page: 0,
             selected_bubble: 0,
             preview_mode: PreviewMode::BestResult,
+            preview_menu_open: false,
+            stage_menu_open: false,
+            compact_toolbar: false,
             auto_follow: true,
             running: false,
             retranslating: false,
@@ -309,6 +307,25 @@ impl WorkbenchState {
                 self.status_line = format!("导入失败：{err}");
             }
         }
+    }
+
+    /// Unloads the current manga and keeps engine settings and files on disk.
+    pub fn close_manga(&mut self) {
+        if self.running || self.retranslating {
+            return;
+        }
+        self.project.title = "未命名漫画工程".to_string();
+        self.project.input_path = None;
+        self.project.pages.clear();
+        self.selected_page = 0;
+        self.selected_bubble = 0;
+        self.preview_mode = PreviewMode::BestResult;
+        self.original_pixels = Pixels::new();
+        self.stage_pixels = Pixels::new();
+        self.sync_bubble_edits();
+        self.scratch_edit = TextEdit::default();
+        self.current_stage_label = "待命".to_string();
+        self.status_line = "已关闭漫画，可打开新文件或文件夹".to_string();
     }
 
     /// Starts the automated 6-stage pipeline on a background thread with live UI updates.

@@ -8,6 +8,7 @@ use rune::Color;
 use rune::Cx;
 use rune::El;
 use rune::FileDialogOptions;
+use rune::Icon;
 use rune::KeyEvent;
 use rune::ScrollSpec;
 use rune::Spring;
@@ -30,8 +31,10 @@ use rune_kit::Divider;
 use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
+use rune_kit::Placement;
 use rune_kit::Progress;
 use rune_kit::ProgressCircle;
+use rune_kit::Select;
 use rune_kit::SegmentedControl;
 use rune_kit::Switch;
 use rune_kit::TextInput;
@@ -41,7 +44,6 @@ use rune_kit::shell::RowStatus;
 use rune_kit::shell::Sidebar;
 use rune_kit::shell::SidebarRow;
 use rune_kit::shell::SidebarSection;
-use rune_kit::shell::SidebarToggle;
 use rune_kit::shell::SplitView;
 use rune_kit::shell::TOOLBAR_HEIGHT;
 use rune_kit::shell::Toolbar;
@@ -51,6 +53,19 @@ use crate::state::EngineKind;
 use crate::state::PreviewMode;
 use crate::state::SingleStage;
 use crate::state::WorkbenchState;
+
+pub(crate) const TITLEBAR_HEIGHT: f32 = 38.0;
+
+static MAXIMIZE: Icon = Icon {
+    name: "maximize-window",
+    view: 16.0,
+    body: r#"<rect x="3.5" y="3.5" width="9" height="9" rx="0.5" stroke="currentColor" fill="none"/>"#,
+};
+static RESTORE: Icon = Icon {
+    name: "restore-window",
+    view: 16.0,
+    body: r#"<path d="M6.5 5.5V3.5H12.5V9.5H10.5M3.5 5.5H10.5V12.5H3.5Z" stroke="currentColor" fill="none" stroke-linejoin="round"/>"#,
+};
 
 /// Global keyboard shortcuts matching the OpenCode desktop shell.
 pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -67,36 +82,61 @@ pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 /// Builds the OpenCode Rune-styled three-pane light workbench.
 pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
-    let k = rune_theme_opencode::kit(false);
+    let mut kit = rune_theme_opencode::kit(false).clone();
+    kit.c.bg_deep = kit.c.bg_base;
+    let k = &kit;
     let c = &k.c;
 
     let sidebar = build_sidebar(state, k);
-    let main = build_main_pane(state, k);
+    let mut menus = Vec::new();
+    let main = build_main_pane(state, k, &mut menus);
     let inspector = build_inspector(state, k);
-    let toolbar = build_toolbar(state, k);
-
-    let toggle = SidebarToggle::new()
-        .size(ControlSize::Large)
-        .past_lights(12.0)
-        .edge(12.0)
-        .gap(6.0)
-        .in_header()
-        .unread(state.running)
-        .labels("显示侧边栏", "隐藏侧边栏");
+    let toolbar = build_toolbar(state, k, &mut menus);
+    let pane_motion = Spring::new(0.28, 0.0);
 
     let split = SplitView::new(main)
         .sidebar(&state.sidebar_pane, |s: &mut WorkbenchState| &mut s.sidebar_pane, sidebar)
         .inspector(&state.inspector_pane, |s: &mut WorkbenchState| &mut s.inspector_pane, inspector)
         .toolbar(toolbar)
-        .titlebar_inset(cx.titlebar_inset())
         .toolbar_in_panel()
         .flat_main(true)
         .sidebar_padding(8.0, 8.0)
-        .sidebar_toggle(toggle)
-        .pane_motion(PaneMotion::new().spring(Spring::new(0.28, 0.0)))
+        .hide_sidebar_toggle()
+        .pane_motion(PaneMotion::new().spring(pane_motion))
         .reduced_motion(cx.is_reduced_motion())
         .grip_labels("调整侧边栏宽度", "调整校对栏宽度")
         .build(k);
+
+    let separator = |key, left, right| {
+        el().key(key)
+            .pin(left, Some(0.0), right, Some(0.0))
+            .w(1.0)
+            .fill(c.border_strong)
+            .motion(pane_motion)
+            .a11y_hidden()
+    };
+    let mut panes = el().w_full().grow(1.0).min_h(0.0).child(split);
+    if state.sidebar_pane.is_open() {
+        let width = state.sidebar_pane.width();
+        panes = panes.child(
+            row()
+                .key("sidebar-header")
+                .absolute(0.0, 0.0)
+                .w(width)
+                .h(TOOLBAR_HEIGHT)
+                .px(16.0)
+                .gap(8.0)
+                .center_y()
+                .motion(pane_motion)
+                .child(text("页面").font(k.ty.ui_medium).color(c.text_base))
+                .child(spacer())
+                .child(text(format!("{} 页", state.project.pages.len())).font(k.ty.mono).color(c.text_faint))
+                .child(sidebar_toggle(k, true)),
+        ).child(separator("sidebar-divider", Some(width), None));
+    }
+    if state.inspector_pane.is_open() {
+        panes = panes.child(separator("inspector-divider", None, Some(state.inspector_pane.width() - 1.0)));
+    }
 
     let border_color = if state.drop_hover { c.border_focus } else { Color::TRANSPARENT };
     let border_w = if state.drop_hover { 2.0 } else { 0.0 };
@@ -113,78 +153,144 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             s.drop_hover = false;
             s.import_dropped_paths(paths);
         })
-        .child(split)
+        .child(col().w_full().h_full().child(build_titlebar(k, cx.is_maximized())).child(panes))
+        .children(menus)
 }
 
-fn build_toolbar(state: &WorkbenchState, k: &Kit) -> Toolbar {
-    let labels: [&str; 6] = [
-        PreviewMode::ALL[0].label(),
-        PreviewMode::ALL[1].label(),
-        PreviewMode::ALL[2].label(),
-        PreviewMode::ALL[3].label(),
-        PreviewMode::ALL[4].label(),
-        PreviewMode::ALL[5].label(),
-    ];
-    let preview_tabs = SegmentedControl::new(&labels, Some(state.preview_mode.index()))
-        .label("预览视图")
-        .as_tabs()
-        .fit()
-        .on_pick(|s: &mut WorkbenchState, i, _| {
-            s.set_preview_mode(PreviewMode::from_index(i));
-        })
-        .build(k)
-        .key("preview-tabs");
+fn build_titlebar(k: &Kit, maximized: bool) -> El {
+    let c = &k.c;
+    let (maximize_icon, maximize_label) = if maximized {
+        (&RESTORE, "还原窗口")
+    } else {
+        (&MAXIMIZE, "最大化")
+    };
+    let button = |key, label, glyph: &'static Icon, action: fn(&mut WorkbenchState, &mut Tx)| {
+        let close = key == "window-close";
+        el().key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .no_window_drag()
+            .size(36.0, 25.0)
+            .radius(5.0)
+            .fill(c.bg_base)
+            .border(1.0, c.border_muted)
+            .hover_fill(if close { c.danger.fg.alpha(0.12) } else { c.hover })
+            .press_fill(c.pressed)
+            .center()
+            .on_press_tx(action)
+            .child(icon(glyph, 16.0).color(c.icon_muted).a11y_hidden())
+    };
+    row().key("window-titlebar")
+        .w_full()
+        .h(TITLEBAR_HEIGHT)
+        .pl(16.0)
+        .pr(9.0)
+        .gap(5.0)
+        .center_y()
+        .window_drag()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
+        .child(text("Ranga · 日漫自动翻译工作台").font(k.ty.ui_medium).color(c.text_base))
+        .child(spacer())
+        .child(button("window-minimize", "最小化", &oc::MINUS, |_, tx| tx.minimize()))
+        .child(button("window-maximize", maximize_label, maximize_icon, |_, tx| tx.toggle_maximized()))
+        .child(button("window-close", "关闭", &oc::CLOSE, |_, tx| tx.close_window()))
+}
 
+fn sidebar_toggle(k: &Kit, open: bool) -> El {
+    let label = if open { "隐藏侧边栏" } else { "显示侧边栏" };
+    IconButton::new(&shell::SIDEBAR)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .help(label)
+        .expanded(open)
+        .on_press(|s: &mut WorkbenchState| s.sidebar_pane.toggle())
+        .build(k)
+        .key("sidebar-toggle")
+}
+
+fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolbar {
+    let preview = Select::new("preview-mode", &PreviewMode::ALL.map(PreviewMode::label))
+        .label("预览视图")
+        .width(76.0)
+        .menu_width(128.0)
+        .placement(Placement::BottomStart)
+        .current(Some(state.preview_mode.label()))
+        .open(state.preview_menu_open)
+        .on_toggle(|s: &mut WorkbenchState| s.preview_menu_open = !s.preview_menu_open)
+        .on_close(|s: &mut WorkbenchState| s.preview_menu_open = false)
+        .on_choose(|s: &mut WorkbenchState, label, _| {
+            s.preview_menu_open = false;
+            if let Some(mode) = PreviewMode::ALL.into_iter().find(|mode| mode.label() == label) {
+                s.set_preview_mode(mode);
+            }
+        })
+        .build(k, menus);
+
+    let compact = state.compact_toolbar;
     let follow_switch = Switch::new(state.auto_follow)
         .web()
-        .label("跟随")
-        .on_toggle(|s: &mut WorkbenchState| {
-            s.auto_follow = !s.auto_follow;
-        })
+        .on_toggle(|s: &mut WorkbenchState| s.auto_follow = !s.auto_follow);
+    let follow_switch = if compact { follow_switch } else { follow_switch.label("跟随") }
         .build(k)
+        .label("跟随处理进度")
+        .help("跟随处理进度")
         .key("follow-switch");
 
-    let run_btn = if state.running {
-        Button::new("停止")
-            .icon(&oc::STOP)
-            .variant(ButtonVariant::Danger)
-            .control_size(ControlSize::Regular)
-            .on_press(|s: &mut WorkbenchState| s.stop_pipeline())
-            .build(k)
-            .key("stop-pipeline")
+    let (run_label, run_icon, run_action, run_variant, run_key) = if state.running {
+        ("停止", &oc::STOP, WorkbenchState::stop_pipeline as fn(&mut WorkbenchState), ButtonVariant::Danger, "stop-pipeline")
     } else {
-        Button::new("开始翻译")
-            .icon(&oc::ARROW_RIGHT)
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
-            .on_press(|s: &mut WorkbenchState| s.start_auto_pipeline())
-            .build(k)
-            .key("start-pipeline")
+        ("开始翻译", &oc::ARROW_RIGHT, WorkbenchState::start_auto_pipeline as fn(&mut WorkbenchState), ButtonVariant::Submit, "start-pipeline")
     };
+    let run_btn = if compact {
+        IconButton::new(run_icon)
+            .variant(IconButtonVariant::Submit)
+            .help(run_label)
+            .on_press(run_action)
+            .build(k)
+    } else {
+        Button::new(run_label)
+            .icon(run_icon)
+            .variant(run_variant)
+            .control_size(ControlSize::Regular)
+            .on_press(run_action)
+            .build(k)
+    }
+    .key(run_key);
 
-    let export_archive = Button::new("导出 CBZ")
-        .icon(&oc::DOWNLOAD)
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
-        .help("导出翻译后的 CBZ / ZIP 漫画包")
-        .on_press_tx(|s: &mut WorkbenchState, tx| {
-            let default_name = format!("{}_zh.cbz", s.project.title);
-            let opts = FileDialogOptions {
-                title: "导出翻译漫画压缩包".to_string(),
-                file_name: Some(default_name),
-                ..FileDialogOptions::default()
+    let export = |s: &mut WorkbenchState, tx: &mut Tx| {
+        let default_name = format!("{}_zh.cbz", s.project.title);
+        let opts = FileDialogOptions {
+            title: "导出翻译漫画压缩包".to_string(),
+            file_name: Some(default_name),
+            ..FileDialogOptions::default()
+        }
+        .filter("CBZ 漫画包", &["cbz"])
+        .filter("ZIP 压缩包", &["zip"]);
+        tx.save_file(opts, |s: &mut WorkbenchState, res, _| {
+            if let Ok(Some(path)) = res {
+                let fmt = ArchiveFormat::from_output_path(&path);
+                s.export_to_path(&path, fmt);
             }
-            .filter("CBZ 漫画包", &["cbz"])
-            .filter("ZIP 压缩包", &["zip"]);
-            tx.save_file(opts, |s: &mut WorkbenchState, res, _| {
-                if let Ok(Some(path)) = res {
-                    let fmt = ArchiveFormat::from_output_path(&path);
-                    s.export_to_path(&path, fmt);
-                }
-            });
-        })
-        .build(k)
-        .key("export-cbz");
+        });
+    };
+    let export_hint = "导出翻译后的 CBZ / ZIP 漫画包";
+    let export_archive = if compact {
+        IconButton::new(&oc::DOWNLOAD)
+            .help(export_hint)
+            .on_press_tx(export)
+            .build(k)
+    } else {
+        Button::new("导出 CBZ")
+            .icon(&oc::DOWNLOAD)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .help(export_hint)
+            .on_press_tx(export)
+            .build(k)
+    }
+    .key("export-cbz");
 
     let export_dir = IconButton::new(&oc::FOLDER)
         .variant(IconButtonVariant::GhostMuted)
@@ -214,8 +320,14 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit) -> Toolbar {
         .build(k)
         .key("inspector-toggle");
 
-    Toolbar::new()
-        .leading(preview_tabs)
+    let toolbar = Toolbar::new();
+    let toolbar = if state.sidebar_pane.is_open() {
+        toolbar
+    } else {
+        toolbar.leading(sidebar_toggle(k, false))
+    };
+    toolbar
+        .leading(preview)
         .trailing(follow_switch)
         .trailing(run_btn)
         .trailing(export_archive)
@@ -225,29 +337,6 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit) -> Toolbar {
 
 fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
     let c = &k.c;
-    let brand_dot = el()
-        .key("brand-dot")
-        .size(8.0, 8.0)
-        .radius(4.0)
-        .fill(rune_theme_opencode::brand(false))
-        .a11y_hidden();
-
-    let header_title = row()
-        .key("brand-header")
-        .w_full()
-        .pt(10.0)
-        .pb(6.0)
-        .gap(8.0)
-        .center_y()
-        .child(brand_dot)
-        .child(text("Ranga").font(k.ty.ui_medium).color(c.text_base))
-        .child(Badge::new("AI 汉化").variant(BadgeVariant::Subtle).build(k))
-        .child(spacer())
-        .child(
-            text(format!("{} 页", state.project.pages.len()))
-                .font(k.ty.mono)
-                .color(c.text_faint),
-        );
 
     let import_file = Button::new("打开文件")
         .icon(&oc::FILE_DOCUMENT)
@@ -297,7 +386,6 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         .header_gap(6.0)
         .header_padding(2.0, 8.0)
         .row_gap(2.0)
-        .header(header_title)
         .header(import_row);
 
     if state.project.pages.is_empty() {
@@ -309,6 +397,24 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
             .key("empty-queue-card");
         sb = sb.child(col().w_full().py(4.0).child(empty));
     } else {
+        let busy = state.running || state.retranslating;
+        let close = Button::new("关闭漫画")
+            .icon(&oc::CLOSE)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .disabled(busy)
+            .help(if busy { "请等待当前任务结束后再关闭" } else { "关闭当前漫画，保留原文件和导出结果" })
+            .on_press(WorkbenchState::close_manga)
+            .build(k)
+            .key("close-manga");
+        sb = sb.header(
+            row().key("loaded-manga")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(text(state.project.title.as_str()).font(k.ty.caption()).color(c.text_muted).truncate().grow(1.0).min_w(0.0))
+                .child(close),
+        );
         let mut section = SidebarSection::new("页面队列").count(state.project.pages.len());
         for page in &state.project.pages {
             let idx = page.index;
@@ -519,30 +625,28 @@ fn tiny_metric_input(
         .child(ti)
 }
 
-fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
+fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
     let c = &k.c;
     let frac = state.overall_progress();
     let pct = (frac * 100.0).round() as u32;
 
-    let stages = [
-        (SingleStage::Bubbles, "1 气泡"),
-        (SingleStage::TextLoc, "2 定位"),
-        (SingleStage::Ocr, "3 OCR"),
-        (SingleStage::Inpaint, "4 去字"),
-        (SingleStage::Translate, "5 翻译"),
-        (SingleStage::Typeset, "6 嵌字"),
-    ];
-    let mut stage_buttons = row().key("stage-debug-strip").gap(2.0).center_y();
-    for (st, short_label) in stages {
-        let btn = Button::new(short_label)
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .help(format!("仅对当前页执行：{}", st.label()))
-            .on_press(move |s: &mut WorkbenchState| s.run_single_stage_test(st))
-            .build(k)
-            .key(format!("stage-{st:?}"));
-        stage_buttons = stage_buttons.child(btn);
-    }
+    let stage_menu = Select::new("single-stage", &SingleStage::ALL.map(SingleStage::label))
+        .label("执行当前页的单步操作")
+        .placeholder("执行单步")
+        .width(108.0)
+        .menu_width(172.0)
+        .placement(Placement::BottomStart)
+        .step_closed(false)
+        .open(state.stage_menu_open)
+        .on_toggle(|s: &mut WorkbenchState| s.stage_menu_open = !s.stage_menu_open)
+        .on_close(|s: &mut WorkbenchState| s.stage_menu_open = false)
+        .on_choose(|s: &mut WorkbenchState, label, _| {
+            s.stage_menu_open = false;
+            if let Some(stage) = SingleStage::ALL.into_iter().find(|stage| stage.label() == label) {
+                s.run_single_stage_test(stage);
+            }
+        })
+        .build(k, menus);
 
     let status_bar = row()
         .key("stage-and-status-band")
@@ -553,7 +657,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
         .justify_between()
         .center_y()
         .gap(12.0)
-        .child(stage_buttons)
+        .child(stage_menu)
         .child(
             row()
                 .gap(8.0)
@@ -573,7 +677,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
                         .font(k.ty.mono)
                         .color(c.text_muted),
                 )
-                .child(el().w(72.0).child(Progress::new(Some(frac)).build(k))),
+                .children((!state.compact_toolbar).then(|| el().w(72.0).child(Progress::new(Some(frac)).build(k)))),
         );
 
     let viewport = if state.project.pages.is_empty() {
@@ -582,7 +686,6 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .fill(c.layer_01)
             .center()
             .gap(10.0)
             .child(icon(&oc::PHOTO, 32.0).color(c.icon_faint).a11y_hidden())
@@ -600,7 +703,6 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
             .min_h(0.0)
             .padding(12.0)
             .gap(12.0)
-            .fill(c.layer_01)
             .child(image_pane("orig-pane", "原图", &state.original_pixels, k))
             .child(image_pane("stage-pane", "译图", &state.stage_pixels, k))
     } else {
@@ -610,7 +712,6 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .padding(12.0)
-            .fill(c.layer_01)
             .child(
                 el().key("stage-fit")
                     .w_full()
@@ -624,6 +725,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit) -> El {
 
     col()
         .key("main-workspace")
+        .on_layout(|s: &mut WorkbenchState, [_, _, width, _]| s.compact_toolbar = width < 440.0)
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -691,7 +793,7 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         if ordered.is_empty() {
             let empty = Card::new()
                 .title("当前页暂无识别框", None)
-                .description("可点击顶部“开始翻译”全自动处理，或用单步“1 气泡”测试检测阈值。")
+                .description("可点击“开始翻译”，或从“执行单步”选择“气泡识别”。")
                 .build(k)
                 .key("empty-inspector-card");
             list = list.child(empty);
