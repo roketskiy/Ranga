@@ -469,6 +469,8 @@ pub struct PipelineConfig {
     pub lama_mask_pad: i32,
     #[serde(default = "default_font_scale")]
     pub default_font_scale: f32,
+    #[serde(default = "default_auto_clean_intermediates")]
+    pub auto_clean_intermediates: bool,
     pub glossary: Vec<GlossaryEntry>,
 }
 
@@ -492,6 +494,10 @@ fn default_font_scale() -> f32 {
     1.0
 }
 
+fn default_auto_clean_intermediates() -> bool {
+    true
+}
+
 impl Default for PipelineConfig {
     fn default() -> Self {
         let root = resolve_project_root();
@@ -509,6 +515,7 @@ impl Default for PipelineConfig {
             furigana_width_ratio: default_furigana_ratio(),
             lama_mask_pad: default_lama_pad(),
             default_font_scale: default_font_scale(),
+            auto_clean_intermediates: default_auto_clean_intermediates(),
             glossary: Vec::new(),
         }
     }

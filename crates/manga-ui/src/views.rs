@@ -696,6 +696,29 @@ fn build_engine_footer(state: &WorkbenchState, k: &Kit) -> El {
                     |s| &mut s.font_scale_input,
                     k,
                 )),
+        )
+        .child(
+            row()
+                .key("auto-clean-row")
+                .w_full()
+                .pt(2.0)
+                .justify_between()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("自动清理中间产物")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                )
+                .child(
+                    Switch::new(state.auto_clean_intermediates)
+                        .web()
+                        .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
+                        .build(k)
+                        .label("自动清理中间产物")
+                        .help("关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志")
+                        .key("auto-clean-switch"),
+                ),
         );
 
     box_col

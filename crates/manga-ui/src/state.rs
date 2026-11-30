@@ -154,6 +154,9 @@ pub struct WorkbenchState {
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
     pub settings_expanded: bool,
+    pub auto_clean_intermediates: bool,
+    pub demo_mode: bool,
+    pub exiting: Arc<AtomicBool>,
 }
 
 impl Default for WorkbenchState {
@@ -162,11 +165,20 @@ impl Default for WorkbenchState {
     }
 }
 
+impl Drop for WorkbenchState {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.cleanup_on_exit();
+        }
+    }
+}
+
 impl WorkbenchState {
     /// Creates an initial workbench state wired to an optional `AppHandle`.
     #[must_use]
     pub fn new(handle: Option<AppHandle<WorkbenchState>>) -> Self {
         let config = PipelineConfig::default();
+        let auto_clean = config.auto_clean_intermediates;
         let proxy_text = config.proxy_url.clone().unwrap_or_default();
         let bubble_thresh_str = format!("{:.2}", config.bubble_score_thresh);
         let text_thresh_str = format!("{:.2}", config.text_det_thresh);
@@ -175,6 +187,14 @@ impl WorkbenchState {
             TranslationBackend::LocalHyMt3 { model_path, .. } => model_path.display().to_string(),
             TranslationBackend::RemoteOpenAi { .. } => "models/Hy-MT3-1.8B-Q8_0.gguf".to_string(),
         };
+        if handle.is_some() {
+            crate::log::append_log(
+                &config.work_dir,
+                "INFO",
+                "APP_START",
+                &format!("workbench initialized (auto_clean_intermediates={auto_clean})"),
+            );
+        }
 
         Self {
             handle,
@@ -219,6 +239,9 @@ impl WorkbenchState {
             sidebar_pane: PaneState::new(268.0).range(210.0, 380.0),
             inspector_pane: PaneState::new(340.0).range(280.0, 480.0),
             settings_expanded: true,
+            auto_clean_intermediates: auto_clean,
+            demo_mode: false,
+            exiting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -263,6 +286,7 @@ impl WorkbenchState {
 
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).
     pub fn load_demo_scene(&mut self) {
+        self.demo_mode = true;
         let root = manga_core::resolve_project_root();
         let work_dir = root.join("artifacts").join("e2e-work");
         let project_json = work_dir.join("project.json");
@@ -479,6 +503,15 @@ impl WorkbenchState {
         self.transfer_total = 0;
         self.transfer_target_name.clear();
         self.transfer_current_item.clear();
+        crate::log::append_log(
+            &self.project.config.work_dir,
+            "INFO",
+            "IMPORT_OK",
+            &format!("title={title}, pages={count}, source={}", input_path.display()),
+        );
+        if self.clean_if_exiting("post-import") {
+            return;
+        }
         self.project.title = title;
         self.project.input_path = Some(input_path);
         self.project.pages = pages;
@@ -506,7 +539,8 @@ impl WorkbenchState {
         self.transfer_target_name.clear();
         self.transfer_current_item.clear();
         self.current_stage_label = "导入失败".to_string();
-        self.status_line = message;
+        self.status_line = message.clone();
+        crate::log::append_log(&self.project.config.work_dir, "ERROR", "IMPORT_ERR", &message);
     }
 
     fn import_input_path_sync(&mut self, path: &Path) {
@@ -567,11 +601,12 @@ impl WorkbenchState {
         );
     }
 
-    /// Unloads the current manga and keeps engine settings and files on disk.
+    /// Unloads the current manga and optionally cleans disk intermediates while keeping logs.
     pub fn close_manga(&mut self) {
         if self.is_busy() {
             return;
         }
+        let closed_title = self.project.title.clone();
         self.project.title = "未命名漫画工程".to_string();
         self.project.input_path = None;
         self.project.pages.clear();
@@ -583,7 +618,124 @@ impl WorkbenchState {
         self.sync_bubble_edits();
         self.scratch_edit = TextEdit::default();
         self.current_stage_label = "待命".to_string();
-        self.status_line = "已关闭漫画，可打开新文件或文件夹".to_string();
+
+        if self.auto_clean_intermediates && !self.demo_mode {
+            let report = crate::log::clean_work_intermediates(
+                &self.project.config.work_dir,
+                true,
+                true,
+                true,
+            );
+            crate::log::append_log(
+                &self.project.config.work_dir,
+                "INFO",
+                "CLOSE_MANGA",
+                &format!("closed '{closed_title}', cleanup: {}", report.summary()),
+            );
+            self.status_line = "已关闭漫画并清理中间产物（仅保留日志）".to_string();
+        } else {
+            crate::log::append_log(
+                &self.project.config.work_dir,
+                "INFO",
+                "CLOSE_MANGA",
+                &format!("closed '{closed_title}' (auto_clean_intermediates=false)"),
+            );
+            self.status_line = "已关闭漫画，可打开新文件或文件夹".to_string();
+        }
+    }
+
+    /// Toggles automatic intermediate cleanup and syncs `project.config`.
+    pub fn toggle_auto_clean_intermediates(&mut self) {
+        self.auto_clean_intermediates = !self.auto_clean_intermediates;
+        self.project.config.auto_clean_intermediates = self.auto_clean_intermediates;
+        let label = if self.auto_clean_intermediates {
+            "已开启：关闭文件/停止/完成/退出时将自动清理中间产物（仅保留日志）"
+        } else {
+            "已关闭自动清理：将保留中间产物与工程文件便于调试"
+        };
+        self.status_line = label.to_string();
+        crate::log::append_log(
+            &self.project.config.work_dir,
+            "INFO",
+            "CONFIG",
+            &format!("auto_clean_intermediates={}", self.auto_clean_intermediates),
+        );
+    }
+
+    /// Cleans up temporary intermediates when the desktop window/application exits.
+    pub fn cleanup_on_exit(&mut self) {
+        if self.exiting.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        if self.auto_clean_intermediates && !self.demo_mode {
+            let report = crate::log::clean_work_intermediates(
+                &self.project.config.work_dir,
+                true,
+                true,
+                true,
+            );
+            crate::log::append_log(
+                &self.project.config.work_dir,
+                "INFO",
+                "APP_EXIT",
+                &format!("exiting workbench, cleanup: {}", report.summary()),
+            );
+        } else {
+            crate::log::append_log(
+                &self.project.config.work_dir,
+                "INFO",
+                "APP_EXIT",
+                "exiting workbench (cleanup skipped)",
+            );
+        }
+    }
+
+    fn maybe_save_project_json(&self) -> String {
+        if self.auto_clean_intermediates || self.demo_mode {
+            return String::new();
+        }
+        let save_path = self.project.config.work_dir.join("project.json");
+        match self.project.save_to_file(&save_path) {
+            Ok(()) => String::new(),
+            Err(err) => format!("（保存工程失败：{err}）"),
+        }
+    }
+
+    fn clean_if_exiting(&self, origin: &str) -> bool {
+        if !self.exiting.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.auto_clean_intermediates && !self.demo_mode {
+            let report = crate::log::clean_work_intermediates(
+                &self.project.config.work_dir,
+                true,
+                true,
+                true,
+            );
+            crate::log::append_log(
+                &self.project.config.work_dir,
+                "INFO",
+                "CLEANUP",
+                &format!("{origin} exit cleanup: {}", report.summary()),
+            );
+        }
+        true
+    }
+
+    fn reset_pages_after_cancel(&mut self) {
+        for page in &mut self.project.pages {
+            page.stage = PageStage::Pending;
+            page.bubbles.clear();
+            page.masks_dir = None;
+            page.overlay_image_path = None;
+            page.inpainted_image_path = None;
+            page.rendered_image_path = None;
+        }
+        self.selected_bubble = 0;
+        self.preview_mode = PreviewMode::BestResult;
+        self.sync_bubble_edits();
+        self.refresh_active_previews();
     }
 
     /// Starts the automated 6-stage pipeline on a background thread with live UI updates.
@@ -600,6 +752,17 @@ impl WorkbenchState {
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         self.current_stage_label = "正在初始化模型…".to_string();
         self.status_line = "全自动流水线启动中…".to_string();
+        crate::log::append_log(
+            &self.project.config.work_dir,
+            "INFO",
+            "PIPELINE_START",
+            &format!(
+                "title={}, pages={}, auto_clean={}",
+                self.project.title,
+                self.project.pages.len(),
+                self.auto_clean_intermediates
+            ),
+        );
 
         let project_clone = self.project.clone();
         let cancel = self.cancel_flag.clone();
@@ -686,17 +849,50 @@ impl WorkbenchState {
                 let h = handle.clone();
                 h.update(move |state, tx| {
                     state.running = false;
+                    if state.clean_if_exiting("post-pipeline") {
+                        return;
+                    }
                     match result {
-                        Ok(done_project) => {
-                            let save_path = done_project.config.work_dir.join("project.json");
-                            let save_note = match done_project.save_to_file(&save_path) {
-                                Ok(()) => String::new(),
-                                Err(err) => format!("（工程保存失败：{err}）"),
+                        Ok(mut done_project) => {
+                            let clean_note = if state.auto_clean_intermediates && !state.demo_mode {
+                                let report = crate::log::clean_pipeline_intermediates(
+                                    &done_project.config.work_dir,
+                                );
+                                for page in &mut done_project.pages {
+                                    page.masks_dir = None;
+                                    page.overlay_image_path = None;
+                                }
+                                crate::log::append_log(
+                                    &done_project.config.work_dir,
+                                    "INFO",
+                                    "PIPELINE_DONE",
+                                    &format!(
+                                        "pages={}, cleaned intermediates: {}",
+                                        done_project.pages.len(),
+                                        report.summary()
+                                    ),
+                                );
+                                String::new()
+                            } else {
+                                let save_path = done_project.config.work_dir.join("project.json");
+                                crate::log::append_log(
+                                    &done_project.config.work_dir,
+                                    "INFO",
+                                    "PIPELINE_DONE",
+                                    &format!(
+                                        "pages={}, kept intermediates",
+                                        done_project.pages.len()
+                                    ),
+                                );
+                                match done_project.save_to_file(&save_path) {
+                                    Ok(()) => String::new(),
+                                    Err(err) => format!("（工程保存失败：{err}）"),
+                                }
                             };
                             state.project = done_project;
                             state.current_stage_label = "全部完成".to_string();
                             state.status_line = format!(
-                                "全部 {} 页处理完成，可校对气泡并导出 .cbz / .zip{save_note}",
+                                "全部 {} 页处理完成，可校对气泡并导出 .cbz / .zip{clean_note}",
                                 state.project.pages.len()
                             );
                             state.sync_bubble_edits();
@@ -704,11 +900,57 @@ impl WorkbenchState {
                         }
                         Err(manga_pipeline::PipelineError::Cancelled) => {
                             state.current_stage_label = "已停止".to_string();
-                            state.status_line = "流水线已手动停止".to_string();
+                            if state.auto_clean_intermediates && !state.demo_mode {
+                                let report = crate::log::clean_work_intermediates(
+                                    &state.project.config.work_dir,
+                                    false,
+                                    true,
+                                    true,
+                                );
+                                state.reset_pages_after_cancel();
+                                crate::log::append_log(
+                                    &state.project.config.work_dir,
+                                    "INFO",
+                                    "PIPELINE_CANCELLED",
+                                    &format!("cleaned stages: {}", report.summary()),
+                                );
+                                state.status_line =
+                                    "流水线已手动停止，已清理本次中间产物".to_string();
+                            } else {
+                                crate::log::append_log(
+                                    &state.project.config.work_dir,
+                                    "INFO",
+                                    "PIPELINE_CANCELLED",
+                                    "cancelled (intermediates preserved)",
+                                );
+                                state.status_line = "流水线已手动停止".to_string();
+                            }
                         }
                         Err(err) => {
+                            let err_str = err.to_string();
                             state.current_stage_label = "失败".to_string();
-                            state.status_line = format!("流水线异常：{err}");
+                            crate::log::append_log(
+                                &state.project.config.work_dir,
+                                "ERROR",
+                                "PIPELINE_ERR",
+                                &err_str,
+                            );
+                            if state.auto_clean_intermediates && !state.demo_mode {
+                                let report = crate::log::clean_work_intermediates(
+                                    &state.project.config.work_dir,
+                                    false,
+                                    true,
+                                    true,
+                                );
+                                state.reset_pages_after_cancel();
+                                crate::log::append_log(
+                                    &state.project.config.work_dir,
+                                    "INFO",
+                                    "CLEANUP",
+                                    &format!("error cleanup: {}", report.summary()),
+                                );
+                            }
+                            state.status_line = format!("流水线异常：{err_str}");
                         }
                     }
                     tx.instant();
@@ -762,16 +1004,23 @@ impl WorkbenchState {
         match manga_pipeline::rerender_single_page(page, &self.project.config) {
             Ok((w, h, rgba)) => {
                 self.stage_pixels.set(w, h, rgba);
-                self.status_line = match self
-                    .project
-                    .save_to_file(&self.project.config.work_dir.join("project.json"))
-                {
-                    Ok(()) => format!("已重绘第 {} 页嵌字效果", idx + 1),
-                    Err(err) => format!("已重绘第 {} 页（保存工程失败：{err}）", idx + 1),
-                };
+                let save_note = self.maybe_save_project_json();
+                self.status_line = format!("已重绘第 {} 页嵌字效果{save_note}", idx + 1);
+                crate::log::append_log(
+                    &self.project.config.work_dir,
+                    "INFO",
+                    "RERENDER",
+                    &format!("page={}", idx + 1),
+                );
             }
             Err(err) => {
                 self.status_line = format!("重绘失败：{err}");
+                crate::log::append_log(
+                    &self.project.config.work_dir,
+                    "ERROR",
+                    "RERENDER_ERR",
+                    &format!("page={}, err={err}", idx + 1),
+                );
             }
         }
     }
@@ -840,18 +1089,28 @@ impl WorkbenchState {
                                 state.sync_bubble_edits();
                                 state.stage_pixels.set(w, h, rgba);
                             }
-                            state.status_line = match state
-                                .project
-                                .save_to_file(&state.project.config.work_dir.join("project.json"))
-                            {
-                                Ok(()) => format!("第 {} 页重翻并嵌字完成", idx + 1),
-                                Err(err) => format!("第 {} 页重翻完成（保存失败：{err}）", idx + 1),
-                            };
+                            let save_note = state.maybe_save_project_json();
+                            state.status_line = format!("第 {} 页重翻并嵌字完成{save_note}", idx + 1);
+                            crate::log::append_log(
+                                &state.project.config.work_dir,
+                                "INFO",
+                                "RETRANSLATE",
+                                &format!("page={}", idx + 1),
+                            );
                         }
                     }
                     Err(err) => {
                         state.status_line = format!("重翻失败：{err}");
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "ERROR",
+                            "RETRANSLATE_ERR",
+                            &format!("page={}, err={err}", idx + 1),
+                        );
                     }
+                }
+                if state.clean_if_exiting("post-retranslate") {
+                    return;
                 }
                 tx.instant();
             });
@@ -930,12 +1189,25 @@ impl WorkbenchState {
                     Ok(written) => {
                         state.current_stage_label = "导出完成".to_string();
                         state.status_line = format!("成功导出 {written} 页到 {}", output_buf.display());
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "INFO",
+                            "EXPORT_OK",
+                            &format!("pages={written}, path={}", output_buf.display()),
+                        );
                     }
                     Err(err) => {
                         state.current_stage_label = "导出失败".to_string();
                         state.status_line = format!("导出失败：{err}");
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "ERROR",
+                            "EXPORT_ERR",
+                            &format!("path={}, err={err}", output_buf.display()),
+                        );
                     }
                 }
+                let _ = state.clean_if_exiting("post-export");
                 tx.instant();
             });
         });
@@ -1004,20 +1276,29 @@ impl WorkbenchState {
                                 }
                             }
                             state.current_stage_label = stage.label().to_string();
-                            state.status_line = match state
-                                .project
-                                .save_to_file(&state.project.config.work_dir.join("project.json"))
-                            {
-                                Ok(()) => format!("第 {} 页 {} 测试完成", idx + 1, stage.label()),
-                                Err(err) => format!("第 {} 页 {} 完成（保存失败：{err}）", idx + 1, stage.label()),
-                            };
+                            let save_note = state.maybe_save_project_json();
+                            state.status_line =
+                                format!("第 {} 页 {} 测试完成{save_note}", idx + 1, stage.label());
+                            crate::log::append_log(
+                                &state.project.config.work_dir,
+                                "INFO",
+                                "STAGE_TEST",
+                                &format!("page={}, stage={}", idx + 1, stage.label()),
+                            );
                         }
                     }
                     Err(err) => {
                         state.current_stage_label = "单步失败".to_string();
                         state.status_line = format!("{} 失败：{err}", stage.label());
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "ERROR",
+                            "STAGE_TEST_ERR",
+                            &format!("page={}, stage={}, err={err}", idx + 1, stage.label()),
+                        );
                     }
                 }
+                let _ = state.clean_if_exiting("post-stage-test");
                 tx.instant();
             });
         });
@@ -1025,6 +1306,7 @@ impl WorkbenchState {
 
     /// Applies UI text inputs into `project.config`.
     pub fn apply_engine_settings(&mut self) {
+        self.project.config.auto_clean_intermediates = self.auto_clean_intermediates;
         let proxy = self.proxy_url.text.trim();
         self.project.config.proxy_url = if proxy.is_empty() {
             None

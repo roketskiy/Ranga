@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod log;
 mod state;
 mod views;
 
@@ -23,7 +24,9 @@ fn main() {
     };
     let app = App::new(spec)
         .color_scheme(ColorScheme::Light)
-        .titlebar(rune::Titlebar::new(views::TITLEBAR_HEIGHT).controls(false));
+        .titlebar(rune::Titlebar::new(views::TITLEBAR_HEIGHT).controls(false))
+        .on_close(|state, _| state.cleanup_on_exit())
+        .on_quit(|state, _| state.cleanup_on_exit());
     let handle = app.handle();
     app.init(move || WorkbenchState::new(Some(handle))).run();
 }
