@@ -1,56 +1,163 @@
-//! Stage 3: Japanese manga recognition using PP-OCRv6 manga and PP-OCRv5 orientation classification.
+//! Stage 3: Japanese manga recognition using `PaddleOCR-VL-1.6-manga-v6` via `llama-server`.
 
-use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::net::SocketAddr;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::net::ToSocketAddrs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
 use image::DynamicImage;
-use image::RgbImage;
-use image::imageops::FilterType;
+use image::ImageEncoder;
+use image::codecs::png::PngEncoder;
 use manga_core::BubbleRegion;
-use manga_core::TextOrientation;
-use ndarray::Array4;
-use ndarray::Ix2;
-use ndarray::Ix3;
-use ort::environment::Environment;
-use ort::session::Session;
-use ort::value::Tensor;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::VisionError;
 use crate::runtime::ModelPaths;
-use crate::runtime::build_session;
 
-/// Preloaded sessions and dictionary for Stage 3 manga text recognition.
+const OCR_PARALLEL_SLOTS: usize = 2;
+
+/// Managed local `llama-server` multimodal session for Stage 3 manga OCR.
 pub struct OcrSessions {
-    pub cls: ort::session::Session,
-    pub rec: ort::session::Session,
-    pub dict: Vec<String>,
+    child: Option<Child>,
+    completions_url: String,
+    agent: ureq::Agent,
 }
 
-impl OcrSessions {
-    /// Loads orientation classification, manga recognition, and dictionary for batch reuse.
-    pub fn load(env: &Environment, models: &ModelPaths) -> Result<Self, VisionError> {
-        let dict_raw = std::fs::read_to_string(&models.ppocr_dict).map_err(|source| VisionError::Io {
-            path: models.ppocr_dict.clone(),
-            source,
-        })?;
-        let dict: Vec<String> = dict_raw.lines().map(str::to_string).collect();
-        let cls = build_session(env, &models.ppocr_cls)?;
-        let rec = build_session(env, &models.ppocr_rec)?;
-        Ok(Self { cls, rec, dict })
+impl Drop for OcrSessions {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
     }
 }
 
-/// Recognizes Japanese text inside every non-furigana `TextLine`.
+impl OcrSessions {
+    /// Starts a local multimodal `llama-server` hosting `PaddleOCR-VL-1.6-manga-v6`.
+    pub fn load(models: &ModelPaths) -> Result<Self, VisionError> {
+        if !models.ocr_vlm_model.is_file() {
+            return Err(VisionError::OcrServer(format!(
+                "OCR model not found at {}",
+                models.ocr_vlm_model.display()
+            )));
+        }
+        if !models.ocr_vlm_mmproj.is_file() {
+            return Err(VisionError::OcrServer(format!(
+                "OCR mmproj not found at {}",
+                models.ocr_vlm_mmproj.display()
+            )));
+        }
+
+        let bin = find_llama_server(&models.models_dir)?;
+        ensure_llama_gpu_available(&bin)?;
+        let port = pick_free_loopback_port()?;
+        let root_url = format!("http://127.0.0.1:{port}");
+        let health_url = format!("{root_url}/health");
+        let completions_url = format!("{root_url}/v1/chat/completions");
+
+        let stderr = if std::env::var_os("RANGA_LLAMA_LOG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        };
+        eprintln!("llama-server (OCR): {}", bin.display());
+
+        let mut command = Command::new(&bin);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = command
+            .args([
+                "-m",
+                &models.ocr_vlm_model.to_string_lossy(),
+                "--mmproj",
+                &models.ocr_vlm_mmproj.to_string_lossy(),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--jinja",
+                "-ngl",
+                "99",
+                "--mmproj-offload",
+                "-c",
+                "4096",
+                "-np",
+                &OCR_PARALLEL_SLOTS.to_string(),
+                "-fa",
+                "on",
+                "--temp",
+                "0",
+                "--no-webui",
+            ])
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|err| {
+                VisionError::OcrServer(format!("Failed to launch {}: {err}", bin.display()))
+            })?;
+
+        let health_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(VisionError::OcrServer(format!(
+                    "OCR llama-server exited early with status {status}"
+                )));
+            }
+            if is_healthy(&health_agent, &health_url) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        if !ready {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(VisionError::OcrServer(format!(
+                "Timed out waiting for OCR llama-server health at {health_url}"
+            )));
+        }
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .into();
+        Ok(Self {
+            child: Some(child),
+            completions_url,
+            agent,
+        })
+    }
+}
+
+/// Recognizes Japanese text inside every `BubbleRegion` on a single page.
 pub fn recognize_page_ocr(
-    env: &Environment,
     models: &ModelPaths,
     image: &DynamicImage,
     regions: &mut [BubbleRegion],
 ) -> Result<(), VisionError> {
-    let mut sessions = OcrSessions::load(env, models)?;
+    let mut sessions = OcrSessions::load(models)?;
     recognize_page_ocr_with_sessions(&mut sessions, image, regions)
 }
 
-/// Runs Stage 3 manga recognition on one page using preloaded sessions and dictionary.
+/// Runs Stage 3 manga recognition on one page using a preloaded `OcrSessions` server.
 pub fn recognize_page_ocr_with_sessions(
     sessions: &mut OcrSessions,
     image: &DynamicImage,
@@ -60,234 +167,325 @@ pub fn recognize_page_ocr_with_sessions(
     recognize_pages_ocr_with_sessions(sessions, &mut one)
 }
 
-/// Runs Stage 3 manga recognition across pages using equal-width batches.
+/// Runs Stage 3 manga recognition across pages concurrently over the loaded VLM server slots.
 pub fn recognize_pages_ocr_with_sessions(
     sessions: &mut OcrSessions,
     pages: &mut [(&DynamicImage, &mut [BubbleRegion])],
 ) -> Result<(), VisionError> {
-    struct PreparedLine {
+    struct BubbleJob {
         page_idx: usize,
         region_idx: usize,
-        line_idx: usize,
-        crop: RgbImage,
-        horizontal: bool,
-        upside_down: bool,
+        data_url: String,
     }
 
-    let cls_session = &mut sessions.cls;
-    let rec_session = &mut sessions.rec;
-    let dict = &sessions.dict;
-
-    let mut prepared = Vec::new();
-    for (page_idx, (image, regions)) in pages.iter().enumerate() {
+    let mut jobs = Vec::new();
+    for (page_idx, (image, regions)) in pages.iter_mut().enumerate() {
         let rgb = image.to_rgb8();
         let (img_w, img_h) = rgb.dimensions();
-        for (region_idx, region) in regions.iter().enumerate() {
-            for (line_idx, line) in region.lines.iter().enumerate() {
-                if line.is_furigana {
-                    continue;
+        for (region_idx, region) in regions.iter_mut().enumerate() {
+            region.source_ja.clear();
+            let has_main_line = region.lines.iter().any(|l| !l.is_furigana);
+            if !has_main_line || img_w == 0 || img_h == 0 {
+                continue;
+            }
+            let data_url = encode_bubble_crop_data_url(&rgb, region)?;
+            jobs.push(BubbleJob {
+                page_idx,
+                region_idx,
+                data_url,
+            });
+        }
+    }
+
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let next_job = Mutex::new(0usize);
+    let results: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::with_capacity(jobs.len()));
+    let first_err: Mutex<Option<VisionError>> = Mutex::new(None);
+    let worker_count = OCR_PARALLEL_SLOTS.min(jobs.len());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    if first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_some()
+                    {
+                        break;
+                    }
+                    let job_idx = {
+                        let mut idx = next_job
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *idx >= jobs.len() {
+                            break;
+                        }
+                        let cur = *idx;
+                        *idx += 1;
+                        cur
+                    };
+                    let job = &jobs[job_idx];
+                    match query_ocr_vlm(&sessions.agent, &sessions.completions_url, &job.data_url) {
+                        Ok(text) => {
+                            results
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push((job.page_idx, job.region_idx, text));
+                        }
+                        Err(err) => {
+                            let mut guard = first_err
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
                 }
-                let x = (line.bbox.x.floor() as u32)
-                    .saturating_sub(2)
-                    .min(img_w.saturating_sub(1));
-                let y = (line.bbox.y.floor() as u32)
-                    .saturating_sub(2)
-                    .min(img_h.saturating_sub(1));
-                let r = (line.bbox.right().ceil() as u32).saturating_add(2).min(img_w);
-                let b = (line.bbox.bottom().ceil() as u32).saturating_add(2).min(img_h);
-                let w = r.saturating_sub(x).max(4).min(img_w - x);
-                let h = b.saturating_sub(y).max(4).min(img_h - y);
-                if w == 0 || h == 0 {
-                    continue;
-                }
-                prepared.push(PreparedLine {
-                    page_idx,
-                    region_idx,
-                    line_idx,
-                    crop: image::imageops::crop_imm(&rgb, x, y, w, h).to_image(),
-                    horizontal: line.orientation != TextOrientation::Vertical,
-                    upside_down: false,
-                });
-            }
+            });
         }
+    });
+
+    if let Some(err) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
     }
 
-    let mut horizontal: Vec<&mut PreparedLine> =
-        prepared.iter_mut().filter(|line| line.horizontal).collect();
-    for chunk in horizontal.chunks_mut(batch_size(cls_session)) {
-        let mut input = Array4::<f32>::zeros((chunk.len(), 3, 48, 192));
-        for (idx, line) in chunk.iter().enumerate() {
-            let resized = image::imageops::resize(&line.crop, 192, 48, FilterType::Triangle);
-            write_bgr_half_slice(&mut input, idx, &resized, 0);
-        }
-        let outputs = cls_session.run(ort::inputs!["x" => Tensor::from_array(input)?])?;
-        let scores = outputs["softmax_0.tmp_0"]
-            .try_extract_array::<f32>()?
-            .into_dimensionality::<Ix2>()
-            .map_err(|err| VisionError::Shape(err.to_string()))?;
-        if scores.shape() != [chunk.len(), 2] {
-            return Err(VisionError::Shape(format!(
-                "OCR orientation output: {:?}",
-                scores.shape()
-            )));
-        }
-        for (line, score) in chunk.iter_mut().zip(scores.rows()) {
-            line.upside_down = score[1] > 0.90 && score[1] > score[0];
-        }
-    }
-
-    let mut buckets: BTreeMap<u32, Vec<PreparedLine>> = BTreeMap::new();
-    for mut line in prepared {
-        let crop = if !line.horizontal {
-            image::imageops::rotate270(&line.crop)
-        } else if line.upside_down {
-            image::imageops::rotate180(&line.crop)
-        } else {
-            line.crop
-        };
-        let (width, height) = crop.dimensions();
-        let target_w = (width as f32 * (48.0 / height as f32))
-            .round()
-            .clamp(16.0, 2048.0) as u32;
-        line.crop = image::imageops::resize(&crop, target_w, 48, FilterType::Triangle);
-        // Match the model's reference preprocessing without padding individual lines.
-        buckets.entry(target_w).or_default().push(line);
-    }
-
-    let rec_batch_size = batch_size(rec_session);
-    for (width, items) in buckets {
-        for chunk in items.chunks(rec_batch_size) {
-            let mut input = Array4::<f32>::zeros((chunk.len(), 3, 48, width as usize));
-            for (idx, line) in chunk.iter().enumerate() {
-                write_bgr_half_slice(&mut input, idx, &line.crop, 0);
-            }
-            let tensor = Tensor::from_array(input)?;
-            let outputs = rec_session.run(ort::inputs!["x" => tensor])?;
-            let logits = outputs["fetch_name_0"]
-                .try_extract_array::<f32>()?
-                .into_dimensionality::<Ix3>()
-                .map_err(|err| VisionError::Shape(err.to_string()))?;
-            if logits.shape()[0] != chunk.len() {
-                return Err(VisionError::Shape(format!(
-                    "OCR recognition output: {:?}",
-                    logits.shape()
-                )));
-            }
-
-            for (item, logits) in chunk.iter().zip(logits.outer_iter()) {
-                let (text, conf) = ctc_greedy_decode(logits, dict);
-                let line = &mut pages[item.page_idx].1[item.region_idx].lines[item.line_idx];
-                line.text_ja = text.trim().to_string();
-                line.confidence = conf;
-            }
-        }
-    }
-
-    for (_, regions) in pages.iter_mut() {
-        for region in regions.iter_mut() {
-            let mut combined = String::new();
-            for line in &region.lines {
-                if !line.is_furigana && !line.text_ja.is_empty() {
-                    combined.push_str(&line.text_ja);
-                }
-            }
-            region.source_ja = combined;
-        }
+    let collected = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (page_idx, region_idx, text) in collected {
+        pages[page_idx].1[region_idx].source_ja = text;
     }
 
     Ok(())
 }
 
-fn batch_size(session: &Session) -> usize {
-    match session
-        .inputs()
-        .first()
-        .and_then(|input| input.dtype().tensor_shape())
-    {
-        Some(shape) if shape.first() == Some(&-1) => 16,
-        _ => 1,
+fn encode_bubble_crop_data_url(
+    rgb: &image::RgbImage,
+    region: &BubbleRegion,
+) -> Result<String, VisionError> {
+    let (img_w, img_h) = rgb.dimensions();
+    let pad = 4i32;
+    let mut x0 = (region.bbox.x.floor() as i32 - pad).max(0);
+    let mut y0 = (region.bbox.y.floor() as i32 - pad).max(0);
+    let mut x1 = (region.bbox.right().ceil() as i32 + pad).min(img_w as i32);
+    let mut y1 = (region.bbox.bottom().ceil() as i32 + pad).min(img_h as i32);
+
+    // Ensure crop dimensions stay safely above vision patch size even on tiny free-text boxes.
+    const MIN_SIDE: i32 = 28;
+    if x1 - x0 < MIN_SIDE {
+        let extra = (MIN_SIDE - (x1 - x0) + 1) / 2;
+        x0 = (x0 - extra).max(0);
+        x1 = (x0 + MIN_SIDE).min(img_w as i32);
+        x0 = (x1 - MIN_SIDE).max(0);
     }
+    if y1 - y0 < MIN_SIDE {
+        let extra = (MIN_SIDE - (y1 - y0) + 1) / 2;
+        y0 = (y0 - extra).max(0);
+        y1 = (y0 + MIN_SIDE).min(img_h as i32);
+        y0 = (y1 - MIN_SIDE).max(0);
+    }
+
+    let cw = (x1 - x0).max(1) as u32;
+    let ch = (y1 - y0).max(1) as u32;
+    let crop = image::imageops::crop_imm(rgb, x0 as u32, y0 as u32, cw, ch).to_image();
+
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut png_bytes));
+    encoder.write_image(crop.as_raw(), cw, ch, image::ExtendedColorType::Rgb8)?;
+
+    Ok(format!("data:image/png;base64,{}", encode_base64(&png_bytes)))
 }
 
-fn write_bgr_half_slice(tensor: &mut Array4<f32>, batch_idx: usize, img: &RgbImage, x_offset: usize) {
-    let (w, h) = img.dimensions();
-    let dst_h = tensor.shape()[2];
-    let dst_w = tensor.shape()[3];
-    let plane_len = dst_h * dst_w;
-    let batch_stride = 3 * plane_len;
-    let scale = 2.0f32 / 255.0;
-    if let Some(raw_dst) = tensor.as_slice_mut() {
-        let item_dst = &mut raw_dst[batch_idx * batch_stride..(batch_idx + 1) * batch_stride];
-        let (p0, rest) = item_dst.split_at_mut(plane_len);
-        let (p1, p2) = rest.split_at_mut(plane_len);
-        let src_raw = img.as_raw();
-        let src_stride = w as usize * 3;
-        for y in 0..h as usize {
-            let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
-            let dst_off = y * dst_w + x_offset;
-            for (x, &[r, g, b]) in src_row.as_chunks::<3>().0.iter().enumerate() {
-                p0[dst_off + x] = f32::from(b) * scale - 1.0;
-                p1[dst_off + x] = f32::from(g) * scale - 1.0;
-                p2[dst_off + x] = f32::from(r) * scale - 1.0;
-            }
-        }
+fn query_ocr_vlm(
+    agent: &ureq::Agent,
+    completions_url: &str,
+    data_url: &str,
+) -> Result<String, VisionError> {
+    #[derive(Serialize)]
+    struct ImageUrl<'a> {
+        url: &'a str,
     }
-}
-
-fn ctc_greedy_decode(logits: ndarray::ArrayView2<'_, f32>, dict: &[String]) -> (String, f32) {
-    let mut out = String::new();
-    let mut prev_idx: usize = 0;
-    let mut prob_sum = 0.0f32;
-    let mut char_count = 0u32;
-
-    for step in logits.rows() {
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        let mut raw_sum = 0.0f32;
-        if let Some(slice) = step.as_slice() {
-            for (c, &val) in slice.iter().enumerate() {
-                raw_sum += val;
-                if val > best_val {
-                    best_val = val;
-                    best_idx = c;
-                }
-            }
-        } else {
-            for (c, &val) in step.iter().enumerate() {
-                raw_sum += val;
-                if val > best_val {
-                    best_val = val;
-                    best_idx = c;
-                }
-            }
-        }
-        if best_idx != 0 && best_idx != prev_idx {
-            let prob = softmax_peak(step, best_val, raw_sum);
-            prob_sum += prob;
-            char_count += 1;
-            let dict_pos = best_idx - 1;
-            if let Some(ch) = dict.get(dict_pos) {
-                out.push_str(ch);
-            } else if best_idx == dict.len() + 1 {
-                out.push(' ');
-            }
-        }
-        prev_idx = best_idx;
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum ContentPart<'a> {
+        ImageUrl { image_url: ImageUrl<'a> },
+        Text { text: &'a str },
+    }
+    #[derive(Serialize)]
+    struct Message<'a> {
+        role: &'a str,
+        content: [ContentPart<'a>; 2],
+    }
+    #[derive(Serialize)]
+    struct Request<'a> {
+        model: &'a str,
+        temperature: f32,
+        max_tokens: u32,
+        messages: [Message<'a>; 1],
+    }
+    #[derive(Deserialize)]
+    struct ChoiceMessage {
+        content: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Choice {
+        message: ChoiceMessage,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        choices: Vec<Choice>,
     }
 
-    let avg_conf = if char_count == 0 {
-        0.0
-    } else {
-        prob_sum / char_count as f32
+    let req = Request {
+        model: "paddleocr-vl",
+        temperature: 0.0,
+        max_tokens: 256,
+        messages: [Message {
+            role: "user",
+            content: [
+                ContentPart::ImageUrl {
+                    image_url: ImageUrl { url: data_url },
+                },
+                ContentPart::Text { text: "OCR:" },
+            ],
+        }],
     };
-    (out, avg_conf)
+
+    let mut resp = agent
+        .post(completions_url)
+        .send_json(&req)
+        .map_err(|err| VisionError::OcrServer(format!("OCR request failed: {err}")))?;
+    let parsed: Response = resp
+        .body_mut()
+        .read_json()
+        .map_err(|err| VisionError::OcrServer(format!("OCR response parse failed: {err}")))?;
+    let raw = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .unwrap_or_default();
+    Ok(raw.replace('\r', "").trim().to_string())
 }
 
-fn softmax_peak(step: ndarray::ArrayView1<'_, f32>, max_val: f32, raw_sum: f32) -> f32 {
-    // Some ONNX recognizers already output softmax probabilities.
-    if (raw_sum - 1.0).abs() < 0.05 && (0.0..=1.0).contains(&max_val) {
-        return max_val;
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
-    let denom: f32 = step.iter().map(|&value| (value - max_val).exp()).sum();
-    if denom <= 0.0 { 0.0 } else { 1.0 / denom }
+    out
+}
+
+fn pick_free_loopback_port() -> Result<u16, VisionError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|err| VisionError::OcrServer(format!("Failed to bind loopback port: {err}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| VisionError::OcrServer(format!("Failed to read local port: {err}")))?
+        .port();
+    Ok(port)
+}
+
+fn is_healthy(agent: &ureq::Agent, health_url: &str) -> bool {
+    if let Some(addr) = parse_loopback_addr(health_url)
+        && TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_err()
+    {
+        return false;
+    }
+    matches!(agent.get(health_url).call(), Ok(resp) if resp.status() == 200)
+}
+
+fn parse_loopback_addr(url: &str) -> Option<SocketAddr> {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host_port = after_scheme.split('/').next()?;
+    host_port.to_socket_addrs().ok()?.next()
+}
+
+fn ensure_llama_gpu_available(bin: &Path) -> Result<(), VisionError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list-devices")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let output = cmd.output().map_err(|err| {
+        VisionError::OcrServer(format!("Failed to probe GPU devices via {}: {err}", bin.display()))
+    })?;
+    if !output.status.success() {
+        let err_msg = String::from_utf8_lossy(&output.stderr);
+        return Err(VisionError::OcrServer(format!(
+            "llama-server GPU check failed at {}: {}",
+            bin.display(),
+            err_msg.trim()
+        )));
+    }
+    let devices = String::from_utf8_lossy(&output.stdout);
+    let has_gpu = devices.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("cuda") || lower.contains("vulkan") || lower.contains("metal") || lower.contains("rocm")
+    });
+    if !has_gpu {
+        return Err(VisionError::OcrServer(format!(
+            "GPU is required for OCR, but {} reported no CUDA/Vulkan device (devices: {})",
+            bin.display(),
+            devices.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn find_llama_server(models_dir: &Path) -> Result<PathBuf, VisionError> {
+    #[cfg(target_os = "windows")]
+    let exe_name = "llama-server.exe";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "llama-server";
+
+    let mut candidates = vec![
+        models_dir.join("llama-cuda").join(exe_name),
+        models_dir.join("llama").join(exe_name),
+        models_dir.join(exe_name),
+        PathBuf::from("models/llama-cuda").join(exe_name),
+        PathBuf::from("models/llama").join(exe_name),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(4) {
+            candidates.push(dir.join("models").join("llama-cuda").join(exe_name));
+            candidates.push(dir.join("models").join("llama").join(exe_name));
+        }
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err(VisionError::OcrServer(format!(
+        "Could not locate {exe_name} under {}",
+        models_dir.display()
+    )))
 }

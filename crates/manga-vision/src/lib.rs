@@ -1,4 +1,4 @@
-//! Vision pipeline: bubble detection, segmentation, PP-OCRv6 manga text recognition, and LaMa inpainting.
+//! Vision pipeline: bubble detection, segmentation, PaddleOCR-VL manga recognition, and LaMa inpainting.
 
 #![forbid(unsafe_code)]
 
@@ -188,6 +188,8 @@ pub enum VisionError {
     RuntimeNotFound(String),
     #[error("ONNX execution provider: {0}")]
     Provider(String),
+    #[error("OCR server error: {0}")]
+    OcrServer(String),
     #[error("Invalid tensor shape: {0}")]
     Shape(String),
 }

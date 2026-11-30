@@ -188,14 +188,12 @@ fn cmd_stage_ocr(args: &[String]) -> anyhow::Result<()> {
     manga_pipeline::stage_ocr(&mut page, &config)?;
     let out_json = out_dir.join("stage3_ocr.json");
     save_page_json(&page, &out_json)?;
-    println!("[Stage 3 PP-OCRv6 manga] 识别完成 -> JSON: {}", out_json.display());
+    println!("[Stage 3 PaddleOCR-VL-manga] 识别完成 -> JSON: {}", out_json.display());
     for b in &page.bubbles {
-        let avg_conf = average_confidence(b);
         println!(
-            "  #{} [{:?}] conf={:.3} JA={:?}",
+            "  #{} [{:?}] JA={:?}",
             b.reading_order + 1,
             b.kind,
-            avg_conf,
             b.source_ja
         );
     }
@@ -344,20 +342,6 @@ fn flag_f32(flags: &[String], name: &str) -> Option<f32> {
 
 fn flag_i32(flags: &[String], name: &str) -> Option<i32> {
     flag_str(flags, name).and_then(|s| s.parse::<i32>().ok())
-}
-
-fn average_confidence(b: &manga_core::BubbleRegion) -> f32 {
-    let valid: Vec<f32> = b
-        .lines
-        .iter()
-        .filter(|l| !l.is_furigana && !l.text_ja.is_empty())
-        .map(|l| l.confidence)
-        .collect();
-    if valid.is_empty() {
-        0.0
-    } else {
-        valid.iter().sum::<f32>() / valid.len() as f32
-    }
 }
 
 fn print_page_summary(pages: &[PageDocument]) {

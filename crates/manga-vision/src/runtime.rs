@@ -15,15 +15,15 @@ use ort::session::builder::GraphOptimizationLevel;
 
 use crate::VisionError;
 
-/// Resolved local paths for every vision ONNX model and dictionary file.
+/// Resolved local paths for every vision model file.
 #[derive(Clone, Debug)]
 pub struct ModelPaths {
+    pub models_dir: PathBuf,
     pub bubble_det: PathBuf,
     pub bubble_seg: PathBuf,
     pub ppocr_det: PathBuf,
-    pub ppocr_cls: PathBuf,
-    pub ppocr_rec: PathBuf,
-    pub ppocr_dict: PathBuf,
+    pub ocr_vlm_model: PathBuf,
+    pub ocr_vlm_mmproj: PathBuf,
     pub lama_inpaint: PathBuf,
 }
 
@@ -32,12 +32,12 @@ impl ModelPaths {
     #[must_use]
     pub fn under(models_dir: &Path) -> Self {
         Self {
+            models_dir: models_dir.to_path_buf(),
             bubble_det: models_dir.join("bubble-det.onnx"),
             bubble_seg: models_dir.join("bubble-seg.onnx"),
             ppocr_det: models_dir.join("ppocrv6-manga-det.onnx"),
-            ppocr_cls: models_dir.join("ppocrv5-cls.onnx"),
-            ppocr_rec: models_dir.join("ppocrv6-manga-rec.onnx"),
-            ppocr_dict: models_dir.join("ppocrv6-manga-dict.txt"),
+            ocr_vlm_model: models_dir.join("PaddleOCR-VL-1.6-manga-v6.gguf"),
+            ocr_vlm_mmproj: models_dir.join("PaddleOCR-VL-1.6-manga-v6-mmproj.gguf"),
             lama_inpaint: models_dir.join("lama-manga-dynamic.onnx"),
         }
     }
@@ -50,7 +50,7 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
         source,
     })?;
     let paths = ModelPaths::under(models_dir);
-    let specs: [(&Path, &str); 7] = [
+    let specs: [(&Path, &str); 6] = [
         (
             &paths.bubble_det,
             "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
@@ -64,16 +64,12 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
             "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
         ),
         (
-            &paths.ppocr_cls,
-            "https://huggingface.co/bukuroo/PPOCRv5-ONNX/resolve/main/ppocrv5-cls.onnx",
+            &paths.ocr_vlm_model,
+            "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6.gguf",
         ),
         (
-            &paths.ppocr_rec,
-            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/rec/manga_rec.onnx",
-        ),
-        (
-            &paths.ppocr_dict,
-            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/ppocrv6_dict.txt",
+            &paths.ocr_vlm_mmproj,
+            "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6-mmproj.gguf",
         ),
         (
             &paths.lama_inpaint,

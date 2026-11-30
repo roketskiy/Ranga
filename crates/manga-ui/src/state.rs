@@ -99,7 +99,7 @@ impl SingleStage {
         match self {
             Self::Bubbles => "1. 气泡识别",
             Self::TextLoc => "2. 文字定位",
-            Self::Ocr => "3. PP-OCR",
+            Self::Ocr => "3. 漫画 OCR",
             Self::Inpaint => "4. 去字修补",
             Self::Translate => "5. 翻译",
             Self::Typeset => "6. 嵌字渲染",

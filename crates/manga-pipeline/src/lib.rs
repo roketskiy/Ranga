@@ -119,16 +119,15 @@ pub fn stage_text_loc(
     Ok((w, h, overlay.into_raw()))
 }
 
-/// Standalone Stage 3: recognizes located text lines with PP-OCRv6 manga.
+/// Standalone Stage 3: recognizes located bubbles with `PaddleOCR-VL-1.6-manga-v6`.
 pub fn stage_ocr(page: &mut PageDocument, config: &PipelineConfig) -> Result<(), PipelineError> {
     if page.bubbles.is_empty() || page.bubbles.iter().all(|b| b.lines.is_empty()) {
         let _preview = stage_text_loc(page, config)?;
     }
     let models = manga_vision::ensure_models(&config.models_dir, config.proxy_url.as_deref())?;
-    let ort_env = manga_vision::init_ort_env(&config.models_dir)?;
     let img = image::open(&page.source_image_path)?;
 
-    manga_vision::recognize_page_ocr(&ort_env, &models, &img, &mut page.bubbles)?;
+    manga_vision::recognize_page_ocr(&models, &img, &mut page.bubbles)?;
     page.stage = PageStage::OcrDone;
     Ok(())
 }
@@ -375,9 +374,9 @@ where
             return Err(PipelineError::Cancelled);
         }
 
-            // Sub-pass 1C: Cross-page equal-width manga recognition (chunks bound high-res RAM).
+        // Sub-pass 1C: PaddleOCR-VL manga recognition over bounded page chunks.
         {
-            let mut ocr_sessions = manga_vision::OcrSessions::load(&ort_env, &models)?;
+            let mut ocr_sessions = manga_vision::OcrSessions::load(&models)?;
             const OCR_CHUNK: usize = 8;
             for chunk_start in (0..total_pages).step_by(OCR_CHUNK) {
                 if cancel.load(Ordering::Relaxed) {
