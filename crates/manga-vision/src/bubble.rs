@@ -629,10 +629,13 @@ fn compute_safe_rect(mask: &BubbleMask, fallback: &Rect) -> Rect {
     )
 }
 
-/// Checks if a bubble interior has uniform background (fast solid fill) or textured/gradient background (LaMa).
+/// Checks if a bubble interior has uniform light or dark background (fast solid fill) or textured/gradient background (LaMa).
 fn classify_bubble_inpaint(rgb: &RgbImage, mask: &BubbleMask) -> InpaintMode {
-    let mut lums: Vec<u8> = Vec::new();
-    let mut colors: Vec<[u8; 3]> = Vec::new();
+    let mut total_samples = 0usize;
+    let mut bright_lums: Vec<u8> = Vec::new();
+    let mut bright_colors: Vec<[u8; 3]> = Vec::new();
+    let mut dark_lums: Vec<u8> = Vec::new();
+    let mut dark_colors: Vec<[u8; 3]> = Vec::new();
     let step = ((mask.width * mask.height) / 1024).max(1);
     let mut idx = 0u32;
 
@@ -645,20 +648,46 @@ fn classify_bubble_inpaint(rgb: &RgbImage, mask: &BubbleMask) -> InpaintMode {
             if !idx.is_multiple_of(step) {
                 continue;
             }
+            total_samples += 1;
             let p = rgb.get_pixel(mask.origin_x + lx, mask.origin_y + ly);
             let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
-            // Exclude dark ink pixels; inspect the background surface inside the bubble.
             if lum > 160 {
-                lums.push(lum);
-                colors.push([p[0], p[1], p[2]]);
+                bright_lums.push(lum);
+                bright_colors.push([p[0], p[1], p[2]]);
+            } else if lum < 95 {
+                dark_lums.push(lum);
+                dark_colors.push([p[0], p[1], p[2]]);
             }
         }
     }
 
-    if lums.len() < 12 {
+    if total_samples < 12 {
         return InpaintMode::LamaInpaint;
     }
 
+    if bright_lums.len() >= 12
+        && bright_lums.len() * 100 >= total_samples * 55
+        && let Some(rgba) = uniform_surface_rgba(&bright_lums, &bright_colors, 215.0, true)
+    {
+        return InpaintMode::BubbleSolidFill { rgba };
+    }
+
+    if dark_lums.len() >= 12
+        && dark_lums.len() * 100 >= total_samples * 55
+        && let Some(rgba) = uniform_surface_rgba(&dark_lums, &dark_colors, 55.0, false)
+    {
+        return InpaintMode::BubbleSolidFill { rgba };
+    }
+
+    InpaintMode::LamaInpaint
+}
+
+fn uniform_surface_rgba(
+    lums: &[u8],
+    colors: &[[u8; 3]],
+    lum_thresh: f32,
+    require_above: bool,
+) -> Option<[u8; 4]> {
     let n = lums.len() as f32;
     let mean = lums.iter().map(|&v| f32::from(v)).sum::<f32>() / n;
     let var = lums
@@ -670,17 +699,19 @@ fn classify_bubble_inpaint(rgb: &RgbImage, mask: &BubbleMask) -> InpaintMode {
         .sum::<f32>()
         / n;
     let std_dev = var.sqrt();
-
-    if std_dev < 16.0 && mean > 215.0 {
-        let r = (colors.iter().map(|c| u32::from(c[0])).sum::<u32>() / colors.len() as u32) as u8;
-        let g = (colors.iter().map(|c| u32::from(c[1])).sum::<u32>() / colors.len() as u32) as u8;
-        let b = (colors.iter().map(|c| u32::from(c[2])).sum::<u32>() / colors.len() as u32) as u8;
-        InpaintMode::BubbleSolidFill {
-            rgba: [r, g, b, 255],
-        }
+    let matches_lum = if require_above {
+        mean > lum_thresh
     } else {
-        InpaintMode::LamaInpaint
+        mean < lum_thresh
+    };
+    if std_dev >= 16.0 || !matches_lum {
+        return None;
     }
+    let count = colors.len() as u32;
+    let r = (colors.iter().map(|c| u32::from(c[0])).sum::<u32>() / count) as u8;
+    let g = (colors.iter().map(|c| u32::from(c[1])).sum::<u32>() / count) as u8;
+    let b = (colors.iter().map(|c| u32::from(c[2])).sum::<u32>() / count) as u8;
+    Some([r, g, b, 255])
 }
 
 /// Sorts bubbles in Japanese manga reading order (row bands top-to-bottom, right-to-left within each band).

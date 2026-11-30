@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ use image::Rgba;
 use image::RgbaImage;
 use manga_core::BubbleKind;
 use manga_core::BubbleRegion;
+use manga_core::InpaintMode;
 use manga_core::Rect;
 use manga_core::TextOrientation;
 use swash::FontRef;
@@ -18,6 +20,8 @@ use swash::scale::ScaleContext;
 use swash::scale::Source;
 use swash::scale::image::Content;
 use thiserror::Error;
+
+const DEFAULT_MANGA_FONT: &[u8] = include_bytes!("../assets/LXGWMarkerGothic-Regular.ttf");
 
 /// Errors produced during font loading or page compositing.
 #[derive(Debug, Error)]
@@ -38,54 +42,52 @@ pub enum TypesetError {
 /// Loaded Chinese typesetting font bytes.
 #[derive(Clone)]
 pub struct TypesetFont {
-    bytes: Vec<u8>,
+    bytes: Cow<'static, [u8]>,
     index: usize,
 }
 
 impl TypesetFont {
-    /// Loads a CJK font from `explicit_path` or common OS font directories.
+    /// Loads a CJK font from `explicit_path` or uses the bundled LXGW Marker Gothic manga font.
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, TypesetError> {
-        if let Some(path) = explicit_path
-            && path.is_file()
-        {
+        if let Some(path) = explicit_path {
             let bytes = std::fs::read(path).map_err(|source| TypesetError::Io {
                 path: path.to_path_buf(),
                 source,
             })?;
-            return Ok(Self { bytes, index: 0 });
+            if FontRef::from_index(&bytes, 0).is_none() {
+                return Err(TypesetError::FontNotFound(format!(
+                    "Invalid font file: {}",
+                    path.display()
+                )));
+            }
+            return Ok(Self {
+                bytes: Cow::Owned(bytes),
+                index: 0,
+            });
         }
 
-        let candidates = [
-            r"C:\Windows\Fonts\msyhbd.ttc",
-            r"C:\Windows\Fonts\simhei.ttf",
-            r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\simsun.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-        ];
-
-        for raw in candidates {
-            let path = Path::new(raw);
-            if path.is_file() {
-                let bytes = std::fs::read(path).map_err(|source| TypesetError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                if FontRef::from_index(&bytes, 0).is_some() {
-                    return Ok(Self { bytes, index: 0 });
-                }
-            }
+        if FontRef::from_index(DEFAULT_MANGA_FONT, 0).is_some() {
+            return Ok(Self {
+                bytes: Cow::Borrowed(DEFAULT_MANGA_FONT),
+                index: 0,
+            });
         }
 
         Err(TypesetError::FontNotFound(
-            "Install Microsoft YaHei / SimHei / NotoSansSC or specify font_path".to_string(),
+            "Bundled LXGW Marker Gothic font is invalid; specify font_path".to_string(),
         ))
     }
 
     fn as_ref(&self) -> Option<FontRef<'_>> {
         FontRef::from_index(&self.bytes, self.index)
     }
+}
+
+#[derive(Clone, Copy)]
+struct TextPalette {
+    fg: [u8; 3],
+    halo: [u8; 3],
+    draw_halo: bool,
 }
 
 /// Renders all translated Chinese bubbles onto `base_image` and returns the composite RGBA frame.
@@ -113,19 +115,78 @@ pub fn render_translated_page(
             },
         );
         let scale_mul = bubble.font_scale_override.unwrap_or(1.0).clamp(0.4, 2.5);
-        let draw_halo = bubble.kind == BubbleKind::FreeText;
+        let palette = choose_text_palette(&canvas, bubble);
 
         match orientation {
             TextOrientation::Vertical => {
-                draw_vertical_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, draw_halo);
+                draw_vertical_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, palette);
             }
             TextOrientation::Horizontal => {
-                draw_horizontal_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, draw_halo);
+                draw_horizontal_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, palette);
             }
         }
     }
 
     Ok(canvas)
+}
+
+fn choose_text_palette(canvas: &RgbaImage, bubble: &BubbleRegion) -> TextPalette {
+    let bg_lum = sample_safe_rect_median_luminance(canvas, &bubble.safe_rect).unwrap_or(
+        match bubble.inpaint_mode {
+            InpaintMode::BubbleSolidFill { rgba } => rgb_luminance(rgba[0], rgba[1], rgba[2]),
+            InpaintMode::LamaInpaint => 255,
+        },
+    );
+    let is_dark_bg = bg_lum < 115;
+    let (fg, halo) = if is_dark_bg {
+        ([248, 248, 250], [16, 16, 20])
+    } else {
+        ([18, 18, 22], [255, 255, 255])
+    };
+    TextPalette {
+        fg,
+        halo,
+        draw_halo: bubble.kind == BubbleKind::FreeText,
+    }
+}
+
+fn sample_safe_rect_median_luminance(canvas: &RgbaImage, rect: &Rect) -> Option<u8> {
+    let (w, h) = canvas.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let x0 = (rect.x.floor() as i64).clamp(0, i64::from(w) - 1) as u32;
+    let y0 = (rect.y.floor() as i64).clamp(0, i64::from(h) - 1) as u32;
+    let x1 = (rect.right().ceil() as i64).clamp(i64::from(x0) + 1, i64::from(w)) as u32;
+    let y1 = (rect.bottom().ceil() as i64).clamp(i64::from(y0) + 1, i64::from(h)) as u32;
+    let rw = x1.saturating_sub(x0);
+    let rh = y1.saturating_sub(y0);
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+
+    let step_x = (rw / 9).max(1);
+    let step_y = (rh / 9).max(1);
+    let mut lums = Vec::with_capacity(81);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = canvas.get_pixel(x, y);
+            lums.push(rgb_luminance(p[0], p[1], p[2]));
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if lums.is_empty() {
+        return None;
+    }
+    lums.sort_unstable();
+    Some(lums[lums.len() / 2])
+}
+
+fn rgb_luminance(r: u8, g: u8, b: u8) -> u8 {
+    ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8
 }
 
 fn draw_vertical_bubble(
@@ -135,7 +196,7 @@ fn draw_vertical_bubble(
     font: FontRef<'_>,
     ctx: &mut ScaleContext,
     scale_mul: f32,
-    draw_halo: bool,
+    palette: TextPalette,
 ) {
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     if chars.is_empty() {
@@ -171,7 +232,7 @@ fn draw_vertical_bubble(
                 col_cx + dx,
                 cy + dy,
                 rotate_90,
-                draw_halo,
+                palette,
             );
         }
     }
@@ -184,7 +245,7 @@ fn draw_horizontal_bubble(
     font: FontRef<'_>,
     ctx: &mut ScaleContext,
     scale_mul: f32,
-    draw_halo: bool,
+    palette: TextPalette,
 ) {
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     if chars.is_empty() {
@@ -207,7 +268,7 @@ fn draw_horizontal_bubble(
 
         for (col_idx, &ch) in line_chars.iter().enumerate() {
             let cx = start_x + (col_idx as f32 + 0.5) * char_step;
-            draw_glyph_centered(canvas, font, ctx, ch, font_size, cx, cy, false, draw_halo);
+            draw_glyph_centered(canvas, font, ctx, ch, font_size, cx, cy, false, palette);
         }
     }
 }
@@ -320,7 +381,7 @@ fn draw_glyph_centered(
     cx: f32,
     cy: f32,
     rotate_90: bool,
-    draw_halo: bool,
+    palette: TextPalette,
 ) {
     if ch.is_whitespace() {
         return;
@@ -340,7 +401,7 @@ fn draw_glyph_centered(
     let origin_x = (cx - draw_w as f32 * 0.5).round() as i32;
     let origin_y = (cy - draw_h as f32 * 0.5).round() as i32;
 
-    if draw_halo {
+    if palette.draw_halo {
         for dy in -2i32..=2 {
             for dx in -2i32..=2 {
                 if dx * dx + dy * dy <= 5 {
@@ -352,7 +413,7 @@ fn draw_glyph_centered(
                         origin_x + dx,
                         origin_y + dy,
                         rotate_90,
-                        [255, 255, 255],
+                        palette.halo,
                     );
                 }
             }
@@ -367,7 +428,7 @@ fn draw_glyph_centered(
         origin_x,
         origin_y,
         rotate_90,
-        [18, 18, 22],
+        palette.fg,
     );
 }
 

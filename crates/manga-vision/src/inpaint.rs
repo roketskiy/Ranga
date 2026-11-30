@@ -138,16 +138,55 @@ pub fn inpaint_page_with_session(
         run_lama_regions(session, &mut canvas, &lama_regions, masks, lama_pad)?;
     } else {
         for region in lama_regions {
-            paint_solid_bubble(
-                &mut canvas,
-                region,
-                masks.bubble_masks.get(&region.id),
-                [255, 255, 255, 255],
-            );
+            let mask = masks.bubble_masks.get(&region.id);
+            let fallback_rgba = estimate_region_bg_rgba(&canvas, region, mask);
+            paint_solid_bubble(&mut canvas, region, mask, fallback_rgba);
         }
     }
 
     Ok(canvas)
+}
+
+fn estimate_region_bg_rgba(
+    canvas: &RgbImage,
+    region: &BubbleRegion,
+    mask: Option<&crate::BubbleMask>,
+) -> [u8; 4] {
+    let (img_w, img_h) = canvas.dimensions();
+    if img_w == 0 || img_h == 0 {
+        return [255, 255, 255, 255];
+    }
+    let x0 = (region.bbox.x.floor() as i64).clamp(0, i64::from(img_w) - 1) as u32;
+    let y0 = (region.bbox.y.floor() as i64).clamp(0, i64::from(img_h) - 1) as u32;
+    let x1 = (region.bbox.right().ceil() as i64).clamp(i64::from(x0) + 1, i64::from(img_w)) as u32;
+    let y1 = (region.bbox.bottom().ceil() as i64).clamp(i64::from(y0) + 1, i64::from(img_h)) as u32;
+    let step = (((x1 - x0) * (y1 - y0)) / 512).max(1);
+    let mut samples: Vec<(u8, [u8; 3])> = Vec::new();
+    let mut idx = 0u32;
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(m) = mask
+                && !m.contains(x, y)
+            {
+                continue;
+            }
+            idx += 1;
+            if !idx.is_multiple_of(step) {
+                continue;
+            }
+            let p = canvas.get_pixel(x, y);
+            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
+            samples.push((lum, [p[0], p[1], p[2]]));
+        }
+    }
+
+    if samples.is_empty() {
+        return [255, 255, 255, 255];
+    }
+    samples.sort_by_key(|&(lum, _)| lum);
+    let (_, rgb) = samples[samples.len() / 2];
+    [rgb[0], rgb[1], rgb[2], 255]
 }
 
 fn padded_bounds(rect: Rect, pad: f32, width: u32, height: u32) -> (u32, u32, u32, u32) {
@@ -167,7 +206,7 @@ fn paint_solid_bubble(
 ) {
     let (img_w, img_h) = canvas.dimensions();
     let fill = Rgb([rgba[0], rgba[1], rgba[2]]);
-    let pad = 4i32;
+    let pad = 8i32;
     let tight_pad = 2i32;
     let region_inner_x0 = (region.bbox.x + 4.0).floor().max(0.0) as u32;
     let region_inner_y0 = (region.bbox.y + 4.0).floor().max(0.0) as u32;
@@ -260,16 +299,51 @@ fn run_lama_regions(
     Ok(())
 }
 
+fn effective_lama_pad(region: &BubbleRegion, lama_pad: f32) -> f32 {
+    if region.kind == BubbleKind::FreeText {
+        // Free-text captions/SFX often carry wide white/black outer strokes that cause LaMa boundary halos if clipped tightly.
+        lama_pad.max(16.0)
+    } else {
+        lama_pad
+    }
+}
+
+fn line_lama_bounds(
+    region: &BubbleRegion,
+    line_rect: Rect,
+    pad: f32,
+    img_w: u32,
+    img_h: u32,
+) -> (u32, u32, u32, u32) {
+    let raw = padded_bounds(line_rect, pad, img_w, img_h);
+    if region.kind != BubbleKind::FreeText {
+        return raw;
+    }
+    let cap = padded_bounds(region.bbox, 2.0, img_w, img_h);
+    let base = padded_bounds(line_rect, 6.0, img_w, img_h);
+    // Allow wide outer-stroke coverage up to the detected FreeText container bounds without spilling onto neighboring art.
+    (
+        raw.0.max(cap.0.min(base.0)),
+        raw.1.max(cap.1.min(base.1)),
+        raw.2.min(cap.2.max(base.2)),
+        raw.3.min(cap.3.max(base.3)),
+    )
+}
+
 fn region_lama_bounds(
     region: &BubbleRegion,
     lama_pad: f32,
     img_w: u32,
     img_h: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let margin = lama_pad + LAMA_CONTEXT_PAD;
+    let pad = effective_lama_pad(region, lama_pad);
     let mut union: Option<(u32, u32, u32, u32)> = None;
     for line in &region.lines {
-        let (x0, y0, x1, y1) = padded_bounds(line.bbox, margin, img_w, img_h);
+        let (lx0, ly0, lx1, ly1) = line_lama_bounds(region, line.bbox, pad, img_w, img_h);
+        let x0 = lx0.saturating_sub(LAMA_CONTEXT_PAD as u32);
+        let y0 = ly0.saturating_sub(LAMA_CONTEXT_PAD as u32);
+        let x1 = (lx1 + LAMA_CONTEXT_PAD as u32).min(img_w);
+        let y1 = (ly1 + LAMA_CONTEXT_PAD as u32).min(img_h);
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
@@ -301,8 +375,9 @@ fn run_lama_roi(
     let mut has_masked_pixels = false;
     for region in regions {
         let bubble_mask = masks.bubble_masks.get(&region.id);
+        let pad = effective_lama_pad(region, lama_pad);
         for line in &region.lines {
-            let (left, top, right, bottom) = padded_bounds(line.bbox, lama_pad, img_w, img_h);
+            let (left, top, right, bottom) = line_lama_bounds(region, line.bbox, pad, img_w, img_h);
             for y in top.max(y0)..bottom.min(y1) {
                 let row_off = (y - y0) as usize * crop_w as usize;
                 for x in left.max(x0)..right.min(x1) {

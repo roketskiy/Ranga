@@ -253,8 +253,12 @@ fn build_text_lines(
         let map_y = img_origin_y as f32 + (det_origin_y + by) as f32 / scale_y;
         let map_w = bw as f32 / scale_x;
         let map_h = bh as f32 / scale_y;
-        let expand_x = (map_w * 0.14).clamp(3.0, 12.0);
-        let expand_y = (map_h * 0.08).clamp(3.0, 12.0);
+        let is_vertical_raw = map_h > map_w * 1.35;
+        let (expand_x, expand_y) = if is_vertical_raw {
+            ((map_w * 0.14).clamp(4.0, 14.0), (map_h * 0.08).clamp(4.0, 14.0))
+        } else {
+            ((map_w * 0.08).clamp(4.0, 14.0), (map_h * 0.18).clamp(5.0, 16.0))
+        };
         let gx = (map_x - expand_x).max(0.0);
         let gy = (map_y - expand_y).max(0.0);
         let gr = (map_x + map_w + expand_x).min(img_w as f32);
