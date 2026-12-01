@@ -824,6 +824,14 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
             .child(ProgressCircle::new(frac).size(13.0).label("总进度").build(k))
             .child(text(format!("{pct}%")).font(k.ty.mono).color(c.text_muted));
     }
+    if !transfer_active && let Some(elapsed_label) = state.pipeline_timer.formatted_label() {
+        status_right = status_right.child(
+            text(elapsed_label)
+                .key("pipeline-elapsed")
+                .font(k.ty.mono)
+                .color(c.text_muted),
+        );
+    }
     if !state.compact_toolbar {
         status_right = status_right.child(el().w(72.0).child(Progress::new(bar_value).build(k)));
     }

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
@@ -107,6 +109,60 @@ impl SingleStage {
     }
 }
 
+/// Tracks end-to-end automated pipeline execution duration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipelineTimer {
+    #[default]
+    Idle,
+    Running {
+        started_at: Instant,
+    },
+    Finished {
+        elapsed: Duration,
+    },
+}
+
+impl PipelineTimer {
+    /// Starts or restarts the timer from now.
+    pub fn start(&mut self) {
+        *self = Self::Running {
+            started_at: Instant::now(),
+        };
+    }
+
+    /// Stops a running timer and returns its elapsed duration, or preserves an already finished duration.
+    pub fn finish(&mut self) -> Option<Duration> {
+        match *self {
+            Self::Idle => None,
+            Self::Running { started_at } => {
+                let elapsed = started_at.elapsed();
+                *self = Self::Finished { elapsed };
+                Some(elapsed)
+            }
+            Self::Finished { elapsed } => Some(elapsed),
+        }
+    }
+
+    /// Resets the timer back to idle.
+    pub fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
+    /// Returns a formatted Chinese duration label when running or finished.
+    #[must_use]
+    pub fn formatted_label(&self) -> Option<String> {
+        match *self {
+            Self::Idle => None,
+            Self::Running { started_at } => {
+                Some(format!("用时 {}", format_elapsed_whole(started_at.elapsed())))
+            }
+            Self::Finished { elapsed } => {
+                Some(format!("用时 {}", format_elapsed_precise(elapsed)))
+            }
+        }
+    }
+}
+
 /// Complete Rune application state for the manga translation workbench.
 pub struct WorkbenchState {
     pub handle: Option<AppHandle<WorkbenchState>>,
@@ -127,6 +183,7 @@ pub struct WorkbenchState {
     pub transfer_target_name: String,
     pub transfer_current_item: String,
     pub cancel_flag: Arc<AtomicBool>,
+    pub pipeline_timer: PipelineTimer,
     pub status_line: String,
     pub current_stage_label: String,
     pub drop_hover: bool,
@@ -220,6 +277,7 @@ impl WorkbenchState {
             transfer_target_name: String::new(),
             transfer_current_item: String::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            pipeline_timer: PipelineTimer::Idle,
             status_line: "拖入 .cbz / .zip / 图片或文件夹，点击“开始全自动翻译”即可流水线处理".to_string(),
             current_stage_label: "待命".to_string(),
             drop_hover: false,
@@ -518,6 +576,7 @@ impl WorkbenchState {
         self.selected_page = 0;
         self.selected_bubble = 0;
         self.preview_mode = PreviewMode::BestResult;
+        self.pipeline_timer.reset();
         self.current_stage_label = "已导入".to_string();
         self.status_line = match display_label {
             Some(label) => format!("已导入 {label}（共 {count} 页），点击“开始翻译”"),
@@ -617,6 +676,7 @@ impl WorkbenchState {
         self.stage_pixels = Pixels::new();
         self.sync_bubble_edits();
         self.scratch_edit = TextEdit::default();
+        self.pipeline_timer.reset();
         self.current_stage_label = "待命".to_string();
 
         if self.auto_clean_intermediates && !self.demo_mode {
@@ -772,6 +832,29 @@ impl WorkbenchState {
             return;
         };
 
+        self.pipeline_timer.start();
+        let ticker_stop = Arc::new(AtomicBool::new(false));
+        let ticker_stop_thread = ticker_stop.clone();
+        let ticker_exit = self.exiting.clone();
+        let ticker_handle = handle.clone();
+        std::thread::spawn(move || {
+            while !ticker_stop_thread.load(Ordering::Relaxed)
+                && !ticker_exit.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(Duration::from_millis(500));
+                if ticker_stop_thread.load(Ordering::Relaxed)
+                    || ticker_exit.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                ticker_handle.update(|state, tx| {
+                    if state.running {
+                        tx.instant();
+                    }
+                });
+            }
+        });
+
         let progress_handle = handle.clone();
         let mut last_ui_push = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
@@ -846,12 +929,15 @@ impl WorkbenchState {
                 });
             },
             move |result| {
+                ticker_stop.store(true, Ordering::Relaxed);
                 let h = handle.clone();
                 h.update(move |state, tx| {
                     state.running = false;
+                    let elapsed = state.pipeline_timer.finish();
                     if state.clean_if_exiting("post-pipeline") {
                         return;
                     }
+                    let elapsed_ms = elapsed.map_or(0, |d| d.as_millis());
                     match result {
                         Ok(mut done_project) => {
                             let clean_note = if state.auto_clean_intermediates && !state.demo_mode {
@@ -867,7 +953,7 @@ impl WorkbenchState {
                                     "INFO",
                                     "PIPELINE_DONE",
                                     &format!(
-                                        "pages={}, cleaned intermediates: {}",
+                                        "pages={}, elapsed_ms={elapsed_ms}, cleaned intermediates: {}",
                                         done_project.pages.len(),
                                         report.summary()
                                     ),
@@ -880,7 +966,7 @@ impl WorkbenchState {
                                     "INFO",
                                     "PIPELINE_DONE",
                                     &format!(
-                                        "pages={}, kept intermediates",
+                                        "pages={}, elapsed_ms={elapsed_ms}, kept intermediates",
                                         done_project.pages.len()
                                     ),
                                 );
@@ -912,7 +998,10 @@ impl WorkbenchState {
                                     &state.project.config.work_dir,
                                     "INFO",
                                     "PIPELINE_CANCELLED",
-                                    &format!("cleaned stages: {}", report.summary()),
+                                    &format!(
+                                        "elapsed_ms={elapsed_ms}, cleaned stages: {}",
+                                        report.summary()
+                                    ),
                                 );
                                 state.status_line =
                                     "流水线已手动停止，已清理本次中间产物".to_string();
@@ -921,7 +1010,7 @@ impl WorkbenchState {
                                     &state.project.config.work_dir,
                                     "INFO",
                                     "PIPELINE_CANCELLED",
-                                    "cancelled (intermediates preserved)",
+                                    &format!("elapsed_ms={elapsed_ms}, cancelled (intermediates preserved)"),
                                 );
                                 state.status_line = "流水线已手动停止".to_string();
                             }
@@ -933,7 +1022,7 @@ impl WorkbenchState {
                                 &state.project.config.work_dir,
                                 "ERROR",
                                 "PIPELINE_ERR",
-                                &err_str,
+                                &format!("elapsed_ms={elapsed_ms}, {err_str}"),
                             );
                             if state.auto_clean_intermediates && !state.demo_mode {
                                 let report = crate::log::clean_work_intermediates(
@@ -1460,6 +1549,29 @@ fn import_action_verb(path: &Path) -> &'static str {
     {
         Some("cbz" | "zip") => "正在加载压缩包",
         _ => "正在载入图片",
+    }
+}
+
+fn format_elapsed_whole(elapsed: Duration) -> String {
+    format_elapsed_parts(elapsed.as_secs(), None)
+}
+
+fn format_elapsed_precise(elapsed: Duration) -> String {
+    let total_tenths = u64::try_from((elapsed.as_millis() + 50) / 100).unwrap_or(u64::MAX);
+    format_elapsed_parts(total_tenths / 10, Some(total_tenths % 10))
+}
+
+fn format_elapsed_parts(total_secs: u64, tenths: Option<u64>) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    match (hours, mins, tenths) {
+        (0, 0, None) => format!("{secs}s"),
+        (0, 0, Some(t)) => format!("{secs}.{t}s"),
+        (0, m, None) => format!("{m}m{secs:02}s"),
+        (0, m, Some(t)) => format!("{m}m{secs:02}.{t}s"),
+        (h, m, None) => format!("{h}h{m:02}m{secs:02}s"),
+        (h, m, Some(t)) => format!("{h}h{m:02}m{secs:02}.{t}s"),
     }
 }
 
