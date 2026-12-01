@@ -13,7 +13,12 @@ use rune::ColorScheme;
 
 use state::WorkbenchState;
 
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+
 fn main() {
+    if let Err(error) = rune::set_app_icon(LOGO) {
+        eprintln!("无法设置应用图标: {error}");
+    }
     let spec = AppSpec::<WorkbenchState> {
         min_size: Some((1120.0, 400.0)),
         scenes: &[("demo", |s| s.load_demo_scene())],

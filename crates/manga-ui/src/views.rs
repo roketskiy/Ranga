@@ -1,5 +1,7 @@
 //! OpenCode Rune-style workbench views for Ranga.
 
+use std::sync::OnceLock;
+
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
 use manga_core::PageStage;
@@ -10,6 +12,7 @@ use rune::El;
 use rune::FileDialogOptions;
 use rune::Icon;
 use rune::KeyEvent;
+use rune::Pixels;
 use rune::ScrollSpec;
 use rune::Spring;
 use rune::SurfaceFit;
@@ -161,6 +164,16 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
 }
 
 fn build_titlebar(k: &Kit, maximized: bool) -> El {
+    static LOGO_PIXELS: OnceLock<Pixels> = OnceLock::new();
+    let logo = LOGO_PIXELS.get_or_init(|| {
+        let image = image::load_from_memory(crate::LOGO)
+            .expect("embedded Ranga logo must be a valid image")
+            .into_rgba8();
+        let image = image::imageops::resize(&image, 24, 24, image::imageops::FilterType::Lanczos3);
+        let pixels = Pixels::new();
+        pixels.set(image.width(), image.height(), image.into_raw());
+        pixels
+    });
     let c = &k.c;
     let (maximize_icon, maximize_label) = if maximized {
         (&RESTORE, "还原窗口")
@@ -193,6 +206,7 @@ fn build_titlebar(k: &Kit, maximized: bool) -> El {
         .center_y()
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
+        .child(el().size(24.0, 24.0).pixels_fit(logo, SurfaceFit::Fit).a11y_hidden())
         .child(text("Ranga · 日漫自动翻译工作台").font(k.ty.ui_medium).color(c.text_base))
         .child(spacer())
         .child(button("window-minimize", "最小化", &oc::MINUS, |_, tx| tx.minimize()))

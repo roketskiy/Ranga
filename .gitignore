@@ -10,3 +10,4 @@ decisions.tsv
 *.cbz
 *.zip
 !assets/**
+!/crates/manga-ui/assets/logo.png
