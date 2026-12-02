@@ -6,12 +6,16 @@
 mod state;
 mod views;
 
+use std::time::Duration;
+
 use manga_install::InstallOptions;
 use manga_install::UninstallOptions;
 use manga_install::default_install_dir;
 use manga_install::install_from_payload;
 use manga_install::launch_installed_app;
+use manga_install::relocate_uninstaller_if_needed;
 use manga_install::uninstall_from_dir;
+use manga_install::win;
 use rune::App;
 use rune::AppSpec;
 use rune::ColorScheme;
@@ -24,6 +28,33 @@ pub(crate) const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payl
 
 fn main() {
     let args = SetupArgs::from_env();
+    if args.uninstall && args.relocated_from_pid.is_none() && !args.headless_probe {
+        let target_dir = args.custom_dir.clone().unwrap_or_else(default_install_dir);
+        let mut forward = Vec::new();
+        if args.silent {
+            forward.push("--silent".to_string());
+        }
+        if !args.register_system {
+            forward.push("--no-register".to_string());
+        }
+        if args.remove_models {
+            forward.push("--remove-models".to_string());
+        }
+        match relocate_uninstaller_if_needed(&target_dir, &forward) {
+            Ok(true) => std::process::exit(0),
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("无法将卸载程序迁移至临时目录: {err}");
+            }
+        }
+    }
+
+    if let Some(pid) = args.relocated_from_pid
+        && pid != 0
+    {
+        let _exited = win::wait_for_pid_exit(pid, Duration::from_secs(10));
+    }
+
     if args.silent {
         let code = run_silent(&args);
         std::process::exit(code);

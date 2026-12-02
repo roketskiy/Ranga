@@ -42,6 +42,8 @@ pub struct SetupArgs {
     pub launch_after: Option<bool>,
     pub register_system: bool,
     pub remove_models: bool,
+    pub relocated_from_pid: Option<u32>,
+    pub headless_probe: bool,
 }
 
 impl SetupArgs {
@@ -74,6 +76,15 @@ impl SetupArgs {
                 "--no-launch" => parsed.launch_after = Some(false),
                 "--no-register" => parsed.register_system = false,
                 "--remove-models" => parsed.remove_models = true,
+                "--relocated" => {
+                    i += 1;
+                    if let Some(pid) = args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                        parsed.relocated_from_pid = Some(pid);
+                    }
+                }
+                "--snap" | "--tree" | "--settle" | "--scene" => {
+                    parsed.headless_probe = true;
+                }
                 "--dir" => {
                     i += 1;
                     if let Some(dir) = args.get(i) {

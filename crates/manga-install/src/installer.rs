@@ -229,11 +229,12 @@ pub fn uninstall_from_dir(
             if path.is_dir() {
                 drop(std::fs::remove_dir_all(&path));
             } else {
-                drop(std::fs::remove_file(&path));
+                remove_file_with_retry(&path);
             }
         }
-        if opts.remove_models && std::fs::remove_dir_all(&opts.install_dir).is_err() {
-            win::schedule_dir_cleanup_after_exit(&opts.install_dir);
+        let keep_models = !opts.remove_models && opts.install_dir.join("models").exists();
+        if !keep_models {
+            remove_dir_with_retry(&opts.install_dir);
         }
     }
 
@@ -241,13 +242,90 @@ pub fn uninstall_from_dir(
         &mut on_progress,
         InstallPhase::Finished,
         1.0,
-        if opts.remove_models {
-            "Ranga 及本地模型已全部卸载"
+        if opts.remove_models || !opts.install_dir.join("models").exists() {
+            "Ranga 已完整卸载并清理全部安装文件"
         } else {
             "Ranga 已卸载（已保留 models 目录）"
         },
     );
     Ok(())
+}
+
+/// Relocates an in-directory uninstaller executable to `%TEMP%` so it can delete
+/// `install_dir\uninstall.exe` cleanly without spawning any console `cmd` or `ping` window.
+/// Returns `Ok(true)` when a relocated child process was spawned and the caller should exit.
+pub fn relocate_uninstaller_if_needed(
+    install_dir: &Path,
+    extra_args: &[String],
+) -> Result<bool, InstallError> {
+    let Ok(self_exe) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let in_target_dir = self_exe
+        .parent()
+        .is_some_and(|parent| paths_equivalent(parent, install_dir));
+    if !in_target_dir {
+        return Ok(false);
+    }
+
+    let temp_dir = std::env::temp_dir();
+    cleanup_stale_temp_uninstallers(&temp_dir);
+    let temp_exe = temp_dir.join(format!("ranga-uninstaller-{}.exe", std::process::id()));
+    std::fs::copy(&self_exe, &temp_exe).map_err(|source| InstallError::Io {
+        path: temp_exe.clone(),
+        source,
+    })?;
+
+    let mut args = vec![
+        "--uninstall".to_string(),
+        "--dir".to_string(),
+        install_dir.to_string_lossy().into_owned(),
+        "--relocated".to_string(),
+        std::process::id().to_string(),
+    ];
+    args.extend_from_slice(extra_args);
+    win::spawn_detached(&temp_exe, Some(&temp_dir), &args)?;
+    Ok(true)
+}
+
+fn cleanup_stale_temp_uninstallers(temp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text == "ranga-uninstaller.exe"
+            || (text.starts_with("ranga-uninstaller-") && text.ends_with(".exe"))
+        {
+            drop(std::fs::remove_file(entry.path()));
+        }
+    }
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn remove_file_with_retry(path: &Path) {
+    for _ in 0..20 {
+        if std::fs::remove_file(path).is_ok() || !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn remove_dir_with_retry(dir: &Path) {
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Checks whether a pre-existing `models/` folder lives in `install_dir`.

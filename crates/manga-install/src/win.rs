@@ -233,27 +233,6 @@ pub fn spawn_detached(exe: &Path, cwd: Option<&Path>, args: &[String]) -> Result
         .map_err(|e| InstallError::System(format!("启动 {} 失败: {e}", exe.display())))
 }
 
-/// Spawns a tiny background `cmd.exe` command that deletes remaining files in `dir` after exit.
-pub fn schedule_dir_cleanup_after_exit(dir: &Path) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let escaped = dir.to_string_lossy().replace('"', "");
-        let script = format!("ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{escaped}\"");
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        drop(cmd.spawn());
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = dir;
-    }
-}
-
 #[cfg(windows)]
 fn configure_hidden_command(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;

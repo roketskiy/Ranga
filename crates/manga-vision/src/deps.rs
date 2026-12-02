@@ -3,10 +3,15 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -828,11 +833,21 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(VisionError::Cancelled);
             }
-            match download_resumable(
+            let parallel_workers = if spec.expected_bytes >= PARALLEL_THRESHOLD_BYTES {
+                if is_pypi_url(&candidate_url) && candidate_proxy.is_none() {
+                    6
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            match download_resumable_with_workers(
                 &candidate_url,
                 &archive_path,
                 Some(spec.expected_bytes),
                 candidate_proxy.as_deref(),
+                parallel_workers,
                 cancel,
                 |done, _total, speed| {
                     on_progress(DepProgressEvent {
@@ -919,29 +934,60 @@ fn build_hf_candidates(
     }
 }
 
+const PARALLEL_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const PARALLEL_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_pypi_url(url: &str) -> bool {
+    url.starts_with("https://mirrors.cloud.tencent.com/pypi/")
+        || url.starts_with("https://repo.huaweicloud.com/repository/pypi/")
+        || url.starts_with("https://pypi.tuna.tsinghua.edu.cn/")
+        || url.starts_with("https://files.pythonhosted.org/")
+}
+
+fn user_agent_for_url(url: &str) -> &'static str {
+    if is_pypi_url(url) {
+        "pip/24.3"
+    } else {
+        "Ranga/0.1"
+    }
+}
+
 fn build_package_candidates(
     url: &str,
     proxy_url: Option<&str>,
 ) -> Vec<(&'static str, String, Option<String>)> {
     let proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let mut out = Vec::new();
     if url.starts_with("https://files.pythonhosted.org/packages/") {
+        let tencent_url = url.replacen(
+            "https://files.pythonhosted.org/packages/",
+            "https://mirrors.cloud.tencent.com/pypi/packages/",
+            1,
+        );
+        let huawei_url = url.replacen(
+            "https://files.pythonhosted.org/packages/",
+            "https://repo.huaweicloud.com/repository/pypi/packages/",
+            1,
+        );
         let tuna_url = url.replacen(
             "https://files.pythonhosted.org/packages/",
             "https://pypi.tuna.tsinghua.edu.cn/packages/",
             1,
         );
+        let mut direct_candidates = vec![
+            ("PyPI 腾讯云镜像", tencent_url.clone(), None),
+            ("PyPI 华为云镜像", huawei_url, None),
+            ("PyPI 清华镜像", tuna_url, None),
+            ("PyPI 官方源 (直连)", url.to_string(), None),
+        ];
+        rank_candidates_by_speed(&mut direct_candidates);
         if let Some(ref p) = proxy {
-            out.push(("PyPI 官方源 (代理)", url.to_string(), Some(p.clone())));
+            direct_candidates.push(("PyPI 腾讯云镜像 (代理)", tencent_url, Some(p.clone())));
+            direct_candidates.push(("PyPI 官方源 (代理)", url.to_string(), Some(p.clone())));
         }
-        out.push(("PyPI 官方源 (直连)", url.to_string(), None));
-        out.push(("PyPI 清华镜像", tuna_url.clone(), None));
-        if let Some(p) = proxy {
-            out.push(("PyPI 清华镜像 (代理)", tuna_url, Some(p)));
-        }
-        return out;
+        return direct_candidates;
     }
 
+    let mut out = Vec::new();
     if let Some(ref p) = proxy {
         out.push(("GitHub 官方源 (代理)", url.to_string(), Some(p.clone())));
     }
@@ -956,11 +1002,93 @@ fn build_package_candidates(
     out
 }
 
+type PackageCandidate = (&'static str, String, Option<String>);
+
+fn rank_candidates_by_speed(candidates: &mut [PackageCandidate]) {
+    let mut ranked: Vec<(usize, Duration, PackageCandidate)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(_, url, proxy)| {
+                let url = url.clone();
+                let proxy = proxy.clone();
+                scope.spawn(move || probe_candidate_latency(&url, proxy.as_deref()))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(idx, h)| {
+                let dur = h.join().unwrap_or(None).unwrap_or(Duration::from_secs(60));
+                (idx, dur, candidates[idx].clone())
+            })
+            .collect()
+    });
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (slot, (_, _, item)) in candidates.iter_mut().zip(ranked) {
+        *slot = item;
+    }
+}
+
+fn probe_candidate_latency(url: &str, proxy_url: Option<&str>) -> Option<Duration> {
+    let agent = build_http_agent(proxy_url, 3, 4)?;
+    let started = Instant::now();
+    let resp = agent
+        .get(url)
+        .header("User-Agent", user_agent_for_url(url))
+        .header("Range", "bytes=0-131071")
+        .call()
+        .ok()?;
+    let status = resp.status().as_u16();
+    if status != 200 && status != 206 {
+        return None;
+    }
+    let mut reader = resp.into_body().into_reader();
+    let mut buf = [0u8; 32 * 1024];
+    let mut read_total = 0usize;
+    while read_total < 131_072 {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => read_total = read_total.saturating_add(n),
+            Err(_) => return None,
+        }
+    }
+    (read_total >= 4096).then(|| started.elapsed())
+}
+
+fn build_http_agent(
+    proxy_url: Option<&str>,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Option<ureq::Agent> {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(connect_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(read_secs + 5)))
+        .timeout_per_read(Some(Duration::from_secs(read_secs)))
+        .http_status_as_error(false);
+    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        let proxy = ureq::Proxy::new(proxy_str).ok()?;
+        builder = builder.proxy(Some(proxy));
+    }
+    Some(builder.build().into())
+}
+
 fn download_resumable(
     url: &str,
     dest: &Path,
     expected_bytes: Option<u64>,
     proxy_url: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, u64, u64),
+) -> Result<(), VisionError> {
+    download_resumable_with_workers(url, dest, expected_bytes, proxy_url, 1, cancel, on_progress)
+}
+
+fn download_resumable_with_workers(
+    url: &str,
+    dest: &Path,
+    expected_bytes: Option<u64>,
+    proxy_url: Option<&str>,
+    parallel_workers: usize,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64, u64),
 ) -> Result<(), VisionError> {
@@ -980,6 +1108,34 @@ fn download_resumable(
     }
 
     let tmp = download_tmp_path(dest);
+    let bitmap_path = append_suffix(dest, ".download.bitmap");
+    let use_parallel = parallel_workers > 1
+        && expected_bytes.is_some_and(|exp| exp >= PARALLEL_THRESHOLD_BYTES)
+        && (!tmp.exists() || bitmap_path.is_file());
+
+    if use_parallel && let Some(total) = expected_bytes {
+        let target = ChunkDownloadTarget {
+            url,
+            dest,
+            tmp: &tmp,
+            bitmap_path: &bitmap_path,
+            total_bytes: total,
+            proxy_url,
+            workers: parallel_workers,
+        };
+        match download_chunked_resumable(target, cancel, &mut on_progress) {
+            Ok(()) => return Ok(()),
+            Err(VisionError::Cancelled) => return Err(VisionError::Cancelled),
+            Err(err) => {
+                // Keep partial `.download.tmp` + `.download.bitmap` if any chunks succeeded
+                // so the next candidate mirror resumes without discarding completed chunks.
+                if bitmap_path.is_file() {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
     let mut existing = file_len(&tmp);
     if let Some(exp) = expected_bytes
         && existing > exp
@@ -1000,7 +1156,7 @@ fn download_resumable(
     }
     let agent: ureq::Agent = builder.build().into();
 
-    let mut req = agent.get(url).header("User-Agent", "Ranga/0.1");
+    let mut req = agent.get(url).header("User-Agent", user_agent_for_url(url));
     if existing > 0 {
         req = req.header("Range", &format!("bytes={existing}-"));
     }
@@ -1107,6 +1263,330 @@ fn download_resumable(
     })?;
     on_progress(downloaded, total_bytes.max(downloaded), 0);
     Ok(())
+}
+
+struct ChunkDownloadTarget<'a> {
+    url: &'a str,
+    dest: &'a Path,
+    tmp: &'a Path,
+    bitmap_path: &'a Path,
+    total_bytes: u64,
+    proxy_url: Option<&'a str>,
+    workers: usize,
+}
+
+fn download_chunked_resumable(
+    target: ChunkDownloadTarget<'_>,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(u64, u64, u64),
+) -> Result<(), VisionError> {
+    let ChunkDownloadTarget {
+        url,
+        dest,
+        tmp,
+        bitmap_path,
+        total_bytes,
+        proxy_url,
+        workers,
+    } = target;
+    let num_chunks = total_bytes.div_ceil(PARALLEL_CHUNK_BYTES) as usize;
+    if num_chunks == 0 {
+        return Err(VisionError::Download("Empty target size".to_string()));
+    }
+
+    // Confirm HTTP 206 Range support before allocating chunks.
+    let probe_agent = build_http_agent(proxy_url, 12, 15).ok_or_else(|| {
+        VisionError::Download(format!("Invalid proxy configuration for {url}"))
+    })?;
+    let probe_resp = probe_agent
+        .get(url)
+        .header("User-Agent", user_agent_for_url(url))
+        .header("Range", "bytes=0-0")
+        .call()
+        .map_err(|err| VisionError::Download(format!("GET {url}: {err}")))?;
+    if probe_resp.status().as_u16() != 206 {
+        return Err(VisionError::Download(format!(
+            "HTTP {} (no Range 206 support)",
+            probe_resp.status().as_u16()
+        )));
+    }
+    drop(probe_resp);
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(tmp)
+        .map_err(|source| VisionError::Io {
+            path: tmp.to_path_buf(),
+            source,
+        })?;
+    file.set_len(total_bytes).map_err(|source| VisionError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+
+    let bitmap = match std::fs::read(bitmap_path) {
+        Ok(bytes) if bytes.len() == num_chunks && file_len(tmp) == total_bytes => bytes,
+        _ => vec![0u8; num_chunks],
+    };
+    std::fs::write(bitmap_path, &bitmap).map_err(|source| VisionError::Io {
+        path: bitmap_path.to_path_buf(),
+        source,
+    })?;
+
+    let already_done: u64 = bitmap
+        .iter()
+        .enumerate()
+        .filter(|&(_, &done)| done == 1)
+        .map(|(idx, _)| chunk_bounds(idx, total_bytes).1)
+        .sum();
+    on_progress(already_done, total_bytes, 0);
+
+    if already_done == total_bytes {
+        drop(file);
+        drop(std::fs::remove_file(bitmap_path));
+        if dest.exists() {
+            drop(std::fs::remove_file(dest));
+        }
+        std::fs::rename(tmp, dest).map_err(|source| VisionError::Io {
+            path: dest.to_path_buf(),
+            source,
+        })?;
+        on_progress(total_bytes, total_bytes, 0);
+        return Ok(());
+    }
+
+    let pending_indices: Vec<usize> = bitmap
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &done)| (done != 1).then_some(idx))
+        .collect();
+    let cursor = AtomicUsize::new(0);
+    let stream_bytes = AtomicU64::new(already_done);
+    let stop_early = AtomicBool::new(false);
+    let started_at = Instant::now();
+    let writer = Mutex::new((file, bitmap));
+    let first_err: Mutex<Option<VisionError>> = Mutex::new(None);
+
+    let worker_count = workers.min(pending_indices.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let Some(agent) = build_http_agent(proxy_url, 15, 25) else {
+                    stop_early.store(true, Ordering::Relaxed);
+                    return;
+                };
+                loop {
+                    if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&chunk_idx) = pending_indices.get(pos) else {
+                        return;
+                    };
+                    let (start, chunk_len) = chunk_bounds(chunk_idx, total_bytes);
+                    match fetch_chunk_with_retry(
+                        &agent,
+                        url,
+                        start,
+                        chunk_len,
+                        cancel,
+                        &stop_early,
+                        &stream_bytes,
+                    ) {
+                        Ok(buf) => {
+                            let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Err(err) = guard.0.seek(SeekFrom::Start(start)) {
+                                set_first_error(&first_err, VisionError::Io {
+                                    path: tmp.to_path_buf(),
+                                    source: err,
+                                });
+                                stop_early.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            if let Err(err) = guard.0.write_all(&buf) {
+                                set_first_error(&first_err, VisionError::Io {
+                                    path: tmp.to_path_buf(),
+                                    source: err,
+                                });
+                                stop_early.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            guard.1[chunk_idx] = 1;
+                            drop(std::fs::write(bitmap_path, &guard.1));
+                        }
+                        Err(err) => {
+                            set_first_error(&first_err, err);
+                            stop_early.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Poll atomic stream progress cleanly on the coordinator thread so `on_progress` stays `!Sync`-safe.
+        let mut last_reported = already_done;
+        while !cancel.load(Ordering::Relaxed) && !stop_early.load(Ordering::Relaxed) {
+            let cur = stream_bytes.load(Ordering::Relaxed).min(total_bytes);
+            if cur > last_reported {
+                let secs = started_at.elapsed().as_secs_f64().max(0.05);
+                let speed = ((cur.saturating_sub(already_done)) as f64 / secs) as u64;
+                on_progress(cur, total_bytes, speed);
+                last_reported = cur;
+            }
+            if cur >= total_bytes || cursor.load(Ordering::Relaxed) >= pending_indices.len() {
+                let completed_all = {
+                    let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.1.iter().all(|&b| b == 1)
+                };
+                if completed_all {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err(VisionError::Cancelled);
+    }
+
+    let (mut file, final_bitmap) = writer
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    file.flush().map_err(|source| VisionError::Io {
+        path: tmp.to_path_buf(),
+        source,
+    })?;
+    drop(file);
+
+    if !final_bitmap.iter().all(|&b| b == 1) {
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        return Err(VisionError::Download(format!("Incomplete chunked transfer from {url}")));
+    }
+
+    drop(std::fs::remove_file(bitmap_path));
+    if dest.exists() {
+        drop(std::fs::remove_file(dest));
+    }
+    std::fs::rename(tmp, dest).map_err(|source| VisionError::Io {
+        path: dest.to_path_buf(),
+        source,
+    })?;
+    let secs = started_at.elapsed().as_secs_f64().max(0.05);
+    let avg_speed = ((total_bytes.saturating_sub(already_done)) as f64 / secs) as u64;
+    on_progress(total_bytes, total_bytes, avg_speed);
+    Ok(())
+}
+
+fn chunk_bounds(idx: usize, total_bytes: u64) -> (u64, u64) {
+    let start = (idx as u64).saturating_mul(PARALLEL_CHUNK_BYTES);
+    let end = start.saturating_add(PARALLEL_CHUNK_BYTES).min(total_bytes);
+    (start, end.saturating_sub(start))
+}
+
+fn fetch_chunk_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    start: u64,
+    chunk_len: u64,
+    cancel: &AtomicBool,
+    stop_early: &AtomicBool,
+    stream_bytes: &AtomicU64,
+) -> Result<Vec<u8>, VisionError> {
+    let end = start.saturating_add(chunk_len).saturating_sub(1);
+    let range_hdr = format!("bytes={start}-{end}");
+    let mut last_err = None;
+    for _attempt in 0..2 {
+        if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
+            return Err(VisionError::Cancelled);
+        }
+        match fetch_single_chunk(agent, url, &range_hdr, chunk_len, cancel, stop_early, stream_bytes) {
+            Ok(buf) => return Ok(buf),
+            Err((VisionError::Cancelled, added)) => {
+                if added > 0 {
+                    stream_bytes.fetch_sub(added, Ordering::Relaxed);
+                }
+                return Err(VisionError::Cancelled);
+            }
+            Err((err, added)) => {
+                if added > 0 {
+                    stream_bytes.fetch_sub(added, Ordering::Relaxed);
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| VisionError::Download(format!("Failed chunk {start}-{end}"))))
+}
+
+fn set_first_error(slot: &Mutex<Option<VisionError>>, err: VisionError) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+fn fetch_single_chunk(
+    agent: &ureq::Agent,
+    url: &str,
+    range_hdr: &str,
+    expected_len: u64,
+    cancel: &AtomicBool,
+    stop_early: &AtomicBool,
+    stream_bytes: &AtomicU64,
+) -> Result<Vec<u8>, (VisionError, u64)> {
+    let resp = agent
+        .get(url)
+        .header("User-Agent", user_agent_for_url(url))
+        .header("Range", range_hdr)
+        .call()
+        .map_err(|err| (VisionError::Download(format!("GET {url}: {err}")), 0))?;
+    let status = resp.status().as_u16();
+    if status != 206 {
+        return Err((
+            VisionError::Download(format!("HTTP {status} for {range_hdr} from {url}")),
+            0,
+        ));
+    }
+
+    let mut out = Vec::with_capacity(expected_len as usize);
+    let mut reader = resp.into_body().into_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut added: u64 = 0;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
+            return Err((VisionError::Download("Aborted chunk".to_string()), added));
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| (VisionError::Download(format!("Read {url}: {err}")), added))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        let inc = n as u64;
+        added = added.saturating_add(inc);
+        stream_bytes.fetch_add(inc, Ordering::Relaxed);
+    }
+
+    if out.len() as u64 != expected_len {
+        return Err((
+            VisionError::Download(format!(
+                "Chunk size mismatch ({} vs expected {}) from {url}",
+                out.len(),
+                expected_len
+            )),
+            added,
+        ));
+    }
+    Ok(out)
 }
 
 fn extract_archive(

@@ -19,6 +19,7 @@ pub use installer::UninstallOptions;
 pub use installer::has_existing_models;
 pub use installer::install_from_payload;
 pub use installer::launch_installed_app;
+pub use installer::relocate_uninstaller_if_needed;
 pub use installer::uninstall_from_dir;
 pub use receipt::CLI_EXE_NAME;
 pub use receipt::INSTALL_RECEIPT_FILE;
