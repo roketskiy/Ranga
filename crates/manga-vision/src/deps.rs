@@ -2,13 +2,14 @@
 
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -16,6 +17,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use tokio::task::JoinSet;
 use zip::ZipArchive;
 
 use crate::VisionError;
@@ -696,7 +698,14 @@ where
                     .iter()
                     .find(|s| s.id == item.id)
                     .ok_or_else(|| VisionError::Download("Unknown model id".to_string()))?;
-                install_hf_model(spec, models_dir, hf_policy, proxy_url, cancel, &mut on_progress)
+                install_hf_model(
+                    spec,
+                    models_dir,
+                    hf_policy,
+                    proxy_url,
+                    cancel,
+                    &mut on_progress,
+                )
             }
         };
 
@@ -747,11 +756,13 @@ pub fn download_hf_file(
         if cancel.load(Ordering::Relaxed) {
             return Err(VisionError::Cancelled);
         }
-        match download_resumable(
+        let workers = recommended_workers_for(expected_bytes);
+        match download_resumable_with_workers(
             &candidate_url,
             dest,
             expected_bytes,
             candidate_proxy.as_deref(),
+            workers,
             cancel,
             |done, total, speed| on_chunk(done, total, speed, label),
         ) {
@@ -833,15 +844,7 @@ where
             if cancel.load(Ordering::Relaxed) {
                 return Err(VisionError::Cancelled);
             }
-            let parallel_workers = if spec.expected_bytes >= PARALLEL_THRESHOLD_BYTES {
-                if is_pypi_url(&candidate_url) && candidate_proxy.is_none() {
-                    6
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
+            let parallel_workers = recommended_workers_for(Some(spec.expected_bytes));
             match download_resumable_with_workers(
                 &candidate_url,
                 &archive_path,
@@ -909,33 +912,52 @@ fn build_hf_candidates(
 ) -> Vec<(&'static str, String, Option<String>)> {
     let mirror_url = url.replacen("https://huggingface.co/", "https://hf-mirror.com/", 1);
     let official_url = url.to_string();
-    let proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
-
-    let mut official = Vec::new();
-    if let Some(ref p) = proxy {
-        official.push(("HF 官方源 (代理)", official_url.clone(), Some(p.clone())));
-    }
-    official.push(("HF 官方源 (直连)", official_url, None));
-
-    let mut mirror = vec![("HF 镜像源 (直连)", mirror_url.clone(), None)];
-    if let Some(p) = proxy {
-        mirror.push(("HF 镜像源 (代理)", mirror_url, Some(p)));
-    }
+    let proxy = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
 
     match policy {
         HfSourcePolicy::OfficialWithMirrorFallback => {
-            official.extend(mirror);
-            official
+            let mut fast_pair = Vec::new();
+            if let Some(ref p) = proxy {
+                fast_pair.push(("HF 官方源 (代理)", official_url.clone(), Some(p.clone())));
+            }
+            fast_pair.push(("HF 镜像源 (直连)", mirror_url.clone(), None));
+            rank_candidates_by_speed(&mut fast_pair);
+            fast_pair.push(("HF 官方源 (直连)", official_url, None));
+            if let Some(p) = proxy {
+                fast_pair.push(("HF 镜像源 (代理)", mirror_url, Some(p)));
+            }
+            fast_pair
         }
         HfSourcePolicy::PreferMirror => {
-            mirror.extend(official);
-            mirror
+            let mut out = vec![("HF 镜像源 (直连)", mirror_url.clone(), None)];
+            if let Some(ref p) = proxy {
+                out.push(("HF 官方源 (代理)", official_url.clone(), Some(p.clone())));
+            }
+            out.push(("HF 官方源 (直连)", official_url, None));
+            if let Some(p) = proxy {
+                out.push(("HF 镜像源 (代理)", mirror_url, Some(p)));
+            }
+            out
         }
     }
 }
 
 const PARALLEL_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
-const PARALLEL_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_DOWNLOAD_WORKERS: usize = 4;
+const SUBBLOCK_BYTES: u64 = 1024 * 1024;
+const MIN_LEASE_SUBBLOCKS: usize = 4;
+const MAX_LEASE_SUBBLOCKS: usize = 64;
+
+fn recommended_workers_for(expected_bytes: Option<u64>) -> usize {
+    if expected_bytes.is_none_or(|b| b < PARALLEL_THRESHOLD_BYTES) {
+        1
+    } else {
+        DEFAULT_DOWNLOAD_WORKERS
+    }
+}
 
 fn is_pypi_url(url: &str) -> bool {
     url.starts_with("https://mirrors.cloud.tencent.com/pypi/")
@@ -952,11 +974,118 @@ fn user_agent_for_url(url: &str) -> &'static str {
     }
 }
 
+fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, VisionError> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    let res = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP/2 runtime: {e}"))
+    });
+    res.as_ref()
+        .map_err(|msg| VisionError::Download(msg.clone()))
+}
+
+fn build_http_client(
+    proxy_url: Option<&str>,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Result<reqwest::Client, VisionError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .read_timeout(Duration::from_secs(read_secs))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(16)
+        .tcp_nodelay(true);
+    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        let proxy = reqwest::Proxy::all(proxy_str).map_err(|err| {
+            VisionError::Download(format!("Invalid proxy URL {proxy_str}: {err}"))
+        })?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|err| VisionError::Download(format!("Build HTTP/2 client: {err}")))
+}
+
+type PackageCandidate = (&'static str, String, Option<String>);
+
+fn rank_candidates_by_speed(candidates: &mut [PackageCandidate]) {
+    let Ok(rt) = shared_http_runtime() else {
+        return;
+    };
+    let mut ranked: Vec<(usize, Duration, PackageCandidate)> = rt.block_on(async {
+        let mut set = JoinSet::new();
+        for (idx, (_, url, proxy)) in candidates.iter().enumerate() {
+            let url = url.clone();
+            let proxy = proxy.clone();
+            set.spawn(async move {
+                let dur = probe_candidate_latency_async(&url, proxy.as_deref()).await;
+                (idx, dur)
+            });
+        }
+        let mut times = vec![Duration::from_secs(60); candidates.len()];
+        while let Some(Ok((idx, dur))) = set.join_next().await {
+            if let Some(d) = dur {
+                times[idx] = d;
+            }
+        }
+        candidates
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(idx, cand)| (idx, times[idx], cand))
+            .collect()
+    });
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (slot, (_, _, item)) in candidates.iter_mut().zip(ranked) {
+        *slot = item;
+    }
+}
+
+async fn probe_candidate_latency_async(url: &str, proxy_url: Option<&str>) -> Option<Duration> {
+    const PROBE_BYTES: usize = 2 * 1024 * 1024;
+    let client = build_http_client(proxy_url, 3, 4).ok()?;
+    let started = Instant::now();
+    let probe_fut = async {
+        let mut resp = client
+            .get(url)
+            .header("User-Agent", user_agent_for_url(url))
+            .header("Range", format!("bytes=0-{}", PROBE_BYTES - 1))
+            .send()
+            .await
+            .ok()?;
+        let status = resp.status().as_u16();
+        if status != 200 && status != 206 {
+            return None;
+        }
+        let mut read_total = 0usize;
+        while read_total < PROBE_BYTES {
+            match resp.chunk().await {
+                Ok(Some(bytes)) => read_total = read_total.saturating_add(bytes.len()),
+                Ok(None) => break,
+                Err(_) => return None,
+            }
+        }
+        (read_total >= 4096).then(|| started.elapsed())
+    };
+    tokio::time::timeout(Duration::from_secs(5), probe_fut)
+        .await
+        .ok()
+        .flatten()
+}
+
 fn build_package_candidates(
     url: &str,
     proxy_url: Option<&str>,
 ) -> Vec<(&'static str, String, Option<String>)> {
-    let proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let proxy = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     if url.starts_with("https://files.pythonhosted.org/packages/") {
         let tencent_url = url.replacen(
             "https://files.pythonhosted.org/packages/",
@@ -991,85 +1120,26 @@ fn build_package_candidates(
     if let Some(ref p) = proxy {
         out.push(("GitHub 官方源 (代理)", url.to_string(), Some(p.clone())));
     }
-    out.push(("GitHub 官方源 (直连)", url.to_string(), None));
     if url.starts_with("https://github.com/") {
-        let gh_mirror = format!("https://gh-proxy.com/{url}");
-        out.push(("GitHub 镜像源 (直连)", gh_mirror.clone(), None));
-        if let Some(p) = proxy {
-            out.push(("GitHub 镜像源 (代理)", gh_mirror, Some(p)));
-        }
+        out.push((
+            "GitHub CDN 镜像 (cdn.gh-proxy.org)",
+            format!("https://cdn.gh-proxy.org/{url}"),
+            None,
+        ));
+        out.push((
+            "GitHub HK 镜像 (hk.gh-proxy.org)",
+            format!("https://hk.gh-proxy.org/{url}"),
+            None,
+        ));
+        out.push((
+            "GitHub 镜像源 (gh-proxy.com)",
+            format!("https://gh-proxy.com/{url}"),
+            None,
+        ));
     }
+    out.push(("GitHub 官方源 (直连)", url.to_string(), None));
+    rank_candidates_by_speed(&mut out);
     out
-}
-
-type PackageCandidate = (&'static str, String, Option<String>);
-
-fn rank_candidates_by_speed(candidates: &mut [PackageCandidate]) {
-    let mut ranked: Vec<(usize, Duration, PackageCandidate)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .iter()
-            .map(|(_, url, proxy)| {
-                let url = url.clone();
-                let proxy = proxy.clone();
-                scope.spawn(move || probe_candidate_latency(&url, proxy.as_deref()))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(idx, h)| {
-                let dur = h.join().unwrap_or(None).unwrap_or(Duration::from_secs(60));
-                (idx, dur, candidates[idx].clone())
-            })
-            .collect()
-    });
-    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    for (slot, (_, _, item)) in candidates.iter_mut().zip(ranked) {
-        *slot = item;
-    }
-}
-
-fn probe_candidate_latency(url: &str, proxy_url: Option<&str>) -> Option<Duration> {
-    let agent = build_http_agent(proxy_url, 3, 4)?;
-    let started = Instant::now();
-    let resp = agent
-        .get(url)
-        .header("User-Agent", user_agent_for_url(url))
-        .header("Range", "bytes=0-131071")
-        .call()
-        .ok()?;
-    let status = resp.status().as_u16();
-    if status != 200 && status != 206 {
-        return None;
-    }
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = [0u8; 32 * 1024];
-    let mut read_total = 0usize;
-    while read_total < 131_072 {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => read_total = read_total.saturating_add(n),
-            Err(_) => return None,
-        }
-    }
-    (read_total >= 4096).then(|| started.elapsed())
-}
-
-fn build_http_agent(
-    proxy_url: Option<&str>,
-    connect_secs: u64,
-    read_secs: u64,
-) -> Option<ureq::Agent> {
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(connect_secs)))
-        .timeout_recv_response(Some(Duration::from_secs(read_secs + 5)))
-        .timeout_per_read(Some(Duration::from_secs(read_secs)))
-        .http_status_as_error(false);
-    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = ureq::Proxy::new(proxy_str).ok()?;
-        builder = builder.proxy(Some(proxy));
-    }
-    Some(builder.build().into())
 }
 
 fn download_resumable(
@@ -1144,104 +1214,127 @@ fn download_resumable_with_workers(
         existing = 0;
     }
 
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_per_read(Some(Duration::from_secs(30)))
-        .http_status_as_error(false);
-    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = ureq::Proxy::new(proxy_str)
-            .map_err(|err| VisionError::Download(format!("Invalid proxy URL {proxy_str}: {err}")))?;
-        builder = builder.proxy(Some(proxy));
-    }
-    let agent: ureq::Agent = builder.build().into();
+    let rt = shared_http_runtime()?;
+    let client = build_http_client(proxy_url, 15, 30)?;
+    let url_owned = url.to_string();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
 
-    let mut req = agent.get(url).header("User-Agent", user_agent_for_url(url));
-    if existing > 0 {
-        req = req.header("Range", &format!("bytes={existing}-"));
-    }
-    let resp = req
-        .call()
-        .map_err(|err| VisionError::Download(format!("GET {url}: {err}")))?;
+    let res = std::thread::scope(|scope| {
+        let cancel_watcher = Arc::clone(&cancel_flag);
+        let cancel_src = cancel;
+        let stop_watcher = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_watcher);
+        scope.spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                if cancel_src.load(Ordering::Relaxed) {
+                    cancel_watcher.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
 
-    let status = resp.status().as_u16();
-    if status == 416 {
-        drop(std::fs::remove_file(&tmp));
-        return download_resumable(url, dest, expected_bytes, proxy_url, cancel, on_progress);
-    }
-    if status != 200 && status != 206 {
-        return Err(VisionError::Download(format!("HTTP {status} from {url}")));
-    }
+        let downloaded = rt.block_on(async {
+            let mut req = client
+                .get(&url_owned)
+                .header("User-Agent", user_agent_for_url(&url_owned));
+            if existing > 0 {
+                req = req.header("Range", format!("bytes={existing}-"));
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|err| VisionError::Download(format!("GET {url_owned}: {err}")))?;
 
-    let content_len = resp
-        .headers()
-        .get("Content-Length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+            let status = resp.status().as_u16();
+            if status == 416 {
+                return Err(VisionError::Download("HTTP 416".to_string()));
+            }
+            if status != 200 && status != 206 {
+                return Err(VisionError::Download(format!(
+                    "HTTP {status} from {url_owned}"
+                )));
+            }
 
-    let (mut file, mut downloaded, total_bytes) = if status == 206 && existing > 0 {
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&tmp)
-            .map_err(|source| VisionError::Io {
+            let content_len = resp.content_length();
+            let (mut file, mut downloaded, total_bytes) = if status == 206 && existing > 0 {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&tmp)
+                    .map_err(|source| VisionError::Io {
+                        path: tmp.clone(),
+                        source,
+                    })?;
+                let total = expected_bytes
+                    .or_else(|| content_len.map(|rem| existing.saturating_add(rem)))
+                    .unwrap_or(0);
+                (f, existing, total)
+            } else {
+                let f = File::create(&tmp).map_err(|source| VisionError::Io {
+                    path: tmp.clone(),
+                    source,
+                })?;
+                let total = expected_bytes.or(content_len).unwrap_or(0);
+                (f, 0, total)
+            };
+
+            let started_at = Instant::now();
+            let initial_bytes = downloaded;
+            let mut last_emit = Instant::now();
+            let mut bytes_since_emit: u64 = 0;
+
+            on_progress(downloaded, total_bytes, 0);
+
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    drop(file.flush());
+                    return Err(VisionError::Cancelled);
+                }
+                let next = resp
+                    .chunk()
+                    .await
+                    .map_err(|err| VisionError::Download(format!("Read {url_owned}: {err}")))?;
+                let Some(chunk) = next else {
+                    break;
+                };
+                file.write_all(&chunk).map_err(|source| VisionError::Io {
+                    path: tmp.clone(),
+                    source,
+                })?;
+                let inc = chunk.len() as u64;
+                downloaded = downloaded.saturating_add(inc);
+                bytes_since_emit = bytes_since_emit.saturating_add(inc);
+
+                if last_emit.elapsed() >= Duration::from_millis(80)
+                    || bytes_since_emit >= 256 * 1024
+                {
+                    let secs = started_at.elapsed().as_secs_f64().max(0.05);
+                    let speed = ((downloaded.saturating_sub(initial_bytes)) as f64 / secs) as u64;
+                    on_progress(downloaded, total_bytes.max(downloaded), speed);
+                    last_emit = Instant::now();
+                    bytes_since_emit = 0;
+                }
+            }
+
+            file.flush().map_err(|source| VisionError::Io {
                 path: tmp.clone(),
                 source,
             })?;
-        let total = expected_bytes
-            .or_else(|| content_len.map(|rem| existing.saturating_add(rem)))
-            .unwrap_or(0);
-        (f, existing, total)
-    } else {
-        let f = File::create(&tmp).map_err(|source| VisionError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        let total = expected_bytes.or(content_len).unwrap_or(0);
-        (f, 0, total)
+            Ok((downloaded, total_bytes))
+        });
+
+        stop_watcher.store(true, Ordering::Relaxed);
+        downloaded
+    });
+
+    let (downloaded, total_bytes) = match res {
+        Err(VisionError::Download(msg)) if msg == "HTTP 416" => {
+            drop(std::fs::remove_file(&tmp));
+            return download_resumable(url, dest, expected_bytes, proxy_url, cancel, on_progress);
+        }
+        other => other?,
     };
-
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = [0u8; 128 * 1024];
-    let started_at = Instant::now();
-    let initial_bytes = downloaded;
-    let mut last_emit = Instant::now();
-    let mut bytes_since_emit: u64 = 0;
-
-    on_progress(downloaded, total_bytes, 0);
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file.flush());
-            return Err(VisionError::Cancelled);
-        }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| VisionError::Download(format!("Read {url}: {err}")))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n]).map_err(|source| VisionError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-        downloaded = downloaded.saturating_add(n as u64);
-        bytes_since_emit = bytes_since_emit.saturating_add(n as u64);
-
-        if last_emit.elapsed() >= Duration::from_millis(80) || bytes_since_emit >= 256 * 1024 {
-            let secs = started_at.elapsed().as_secs_f64().max(0.05);
-            let speed = ((downloaded.saturating_sub(initial_bytes)) as f64 / secs) as u64;
-            on_progress(downloaded, total_bytes.max(downloaded), speed);
-            last_emit = Instant::now();
-            bytes_since_emit = 0;
-        }
-    }
-
-    file.flush().map_err(|source| VisionError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    drop(file);
 
     if let Some(exp) = expected_bytes
         && downloaded != exp
@@ -1289,28 +1382,32 @@ fn download_chunked_resumable(
         proxy_url,
         workers,
     } = target;
-    let num_chunks = total_bytes.div_ceil(PARALLEL_CHUNK_BYTES) as usize;
-    if num_chunks == 0 {
+    let num_subblocks = total_bytes.div_ceil(SUBBLOCK_BYTES) as usize;
+    if num_subblocks == 0 {
         return Err(VisionError::Download("Empty target size".to_string()));
     }
 
-    // Confirm HTTP 206 Range support before allocating chunks.
-    let probe_agent = build_http_agent(proxy_url, 12, 15).ok_or_else(|| {
-        VisionError::Download(format!("Invalid proxy configuration for {url}"))
+    let rt = shared_http_runtime()?;
+    let client = build_http_client(proxy_url, 12, 25)?;
+    let orig_url = url.to_string();
+
+    // Probe Range 206 support and capture resolved CDN target URL once (avoids 302 per chunk).
+    let resolved_url = rt.block_on(async {
+        let resp = client
+            .get(&orig_url)
+            .header("User-Agent", user_agent_for_url(&orig_url))
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .map_err(|err| VisionError::Download(format!("GET {orig_url}: {err}")))?;
+        let status = resp.status().as_u16();
+        if status != 206 {
+            return Err(VisionError::Download(format!(
+                "HTTP {status} (no Range 206 support)"
+            )));
+        }
+        Ok(resp.url().as_str().to_string())
     })?;
-    let probe_resp = probe_agent
-        .get(url)
-        .header("User-Agent", user_agent_for_url(url))
-        .header("Range", "bytes=0-0")
-        .call()
-        .map_err(|err| VisionError::Download(format!("GET {url}: {err}")))?;
-    if probe_resp.status().as_u16() != 206 {
-        return Err(VisionError::Download(format!(
-            "HTTP {} (no Range 206 support)",
-            probe_resp.status().as_u16()
-        )));
-    }
-    drop(probe_resp);
 
     let file = OpenOptions::new()
         .create(true)
@@ -1322,14 +1419,15 @@ fn download_chunked_resumable(
             path: tmp.to_path_buf(),
             source,
         })?;
-    file.set_len(total_bytes).map_err(|source| VisionError::Io {
-        path: tmp.to_path_buf(),
-        source,
-    })?;
+    file.set_len(total_bytes)
+        .map_err(|source| VisionError::Io {
+            path: tmp.to_path_buf(),
+            source,
+        })?;
 
     let bitmap = match std::fs::read(bitmap_path) {
-        Ok(bytes) if bytes.len() == num_chunks && file_len(tmp) == total_bytes => bytes,
-        _ => vec![0u8; num_chunks],
+        Ok(bytes) if bytes.len() == num_subblocks && file_len(tmp) == total_bytes => bytes,
+        _ => vec![0u8; num_subblocks],
     };
     std::fs::write(bitmap_path, &bitmap).map_err(|source| VisionError::Io {
         path: bitmap_path.to_path_buf(),
@@ -1340,7 +1438,7 @@ fn download_chunked_resumable(
         .iter()
         .enumerate()
         .filter(|&(_, &done)| done == 1)
-        .map(|(idx, _)| chunk_bounds(idx, total_bytes).1)
+        .map(|(idx, _)| subblock_bounds(idx, total_bytes).1)
         .sum();
     on_progress(already_done, total_bytes, 0);
 
@@ -1358,78 +1456,81 @@ fn download_chunked_resumable(
         return Ok(());
     }
 
-    let pending_indices: Vec<usize> = bitmap
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &done)| (done != 1).then_some(idx))
-        .collect();
-    let cursor = AtomicUsize::new(0);
-    let stream_bytes = AtomicU64::new(already_done);
-    let stop_early = AtomicBool::new(false);
+    let leases = build_range_leases(&bitmap, workers);
+    let lease_cursor = Arc::new(AtomicUsize::new(0));
+    let stream_bytes = Arc::new(AtomicU64::new(already_done));
+    let stop_early = Arc::new(AtomicBool::new(false));
+    let cancel_proxy = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
-    let writer = Mutex::new((file, bitmap));
-    let first_err: Mutex<Option<VisionError>> = Mutex::new(None);
+    let writer = Arc::new(Mutex::new((file, bitmap)));
+    let first_err: Arc<Mutex<Option<VisionError>>> = Arc::new(Mutex::new(None));
+    let active_workers = workers.min(leases.len()).max(1);
+    let leases = Arc::new(leases);
+    let resolved_shared = Arc::new(Mutex::new(resolved_url));
 
-    let worker_count = workers.min(pending_indices.len()).max(1);
+    let finished = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let Some(agent) = build_http_agent(proxy_url, 15, 25) else {
-                    stop_early.store(true, Ordering::Relaxed);
-                    return;
-                };
-                loop {
-                    if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(&chunk_idx) = pending_indices.get(pos) else {
-                        return;
-                    };
-                    let (start, chunk_len) = chunk_bounds(chunk_idx, total_bytes);
-                    match fetch_chunk_with_retry(
-                        &agent,
-                        url,
-                        start,
-                        chunk_len,
-                        cancel,
-                        &stop_early,
-                        &stream_bytes,
-                    ) {
-                        Ok(buf) => {
-                            let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Err(err) = guard.0.seek(SeekFrom::Start(start)) {
-                                set_first_error(&first_err, VisionError::Io {
-                                    path: tmp.to_path_buf(),
-                                    source: err,
-                                });
-                                stop_early.store(true, Ordering::Relaxed);
-                                return;
-                            }
-                            if let Err(err) = guard.0.write_all(&buf) {
-                                set_first_error(&first_err, VisionError::Io {
-                                    path: tmp.to_path_buf(),
-                                    source: err,
-                                });
-                                stop_early.store(true, Ordering::Relaxed);
-                                return;
-                            }
-                            guard.1[chunk_idx] = 1;
-                            drop(std::fs::write(bitmap_path, &guard.1));
-                        }
-                        Err(err) => {
-                            set_first_error(&first_err, err);
-                            stop_early.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
-            });
-        }
+        let fin_spawn = Arc::clone(&finished);
+        let rt_ref = rt;
+        let client_clone = client.clone();
+        let leases_clone = Arc::clone(&leases);
+        let cursor_clone = Arc::clone(&lease_cursor);
+        let stream_clone = Arc::clone(&stream_bytes);
+        let stop_clone = Arc::clone(&stop_early);
+        let cancel_clone = Arc::clone(&cancel_proxy);
+        let writer_clone = Arc::clone(&writer);
+        let err_clone = Arc::clone(&first_err);
+        let resolved_clone = Arc::clone(&resolved_shared);
+        let tmp_path = tmp.to_path_buf();
+        let bmap_path = bitmap_path.to_path_buf();
+        let orig_clone = orig_url.clone();
 
-        // Poll atomic stream progress cleanly on the coordinator thread so `on_progress` stays `!Sync`-safe.
+        scope.spawn(move || {
+            rt_ref.block_on(async move {
+                let mut set = JoinSet::new();
+                for _ in 0..active_workers {
+                    let c = client_clone.clone();
+                    let l = Arc::clone(&leases_clone);
+                    let cur = Arc::clone(&cursor_clone);
+                    let sb = Arc::clone(&stream_clone);
+                    let st = Arc::clone(&stop_clone);
+                    let cn = Arc::clone(&cancel_clone);
+                    let wr = Arc::clone(&writer_clone);
+                    let er = Arc::clone(&err_clone);
+                    let rs = Arc::clone(&resolved_clone);
+                    let tp = tmp_path.clone();
+                    let bp = bmap_path.clone();
+                    let ou = orig_clone.clone();
+                    set.spawn(async move {
+                        run_lease_worker(
+                            c,
+                            ou,
+                            rs,
+                            l,
+                            cur,
+                            total_bytes,
+                            tp,
+                            bp,
+                            wr,
+                            sb,
+                            cn,
+                            st,
+                            er,
+                        )
+                        .await;
+                    });
+                }
+                while set.join_next().await.is_some() {}
+            });
+            fin_spawn.store(true, Ordering::Release);
+        });
+
         let mut last_reported = already_done;
-        while !cancel.load(Ordering::Relaxed) && !stop_early.load(Ordering::Relaxed) {
+        while !finished.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Relaxed) {
+                cancel_proxy.store(true, Ordering::Relaxed);
+                stop_early.store(true, Ordering::Relaxed);
+            }
             let cur = stream_bytes.load(Ordering::Relaxed).min(total_bytes);
             if cur > last_reported {
                 let secs = started_at.elapsed().as_secs_f64().max(0.05);
@@ -1437,37 +1538,31 @@ fn download_chunked_resumable(
                 on_progress(cur, total_bytes, speed);
                 last_reported = cur;
             }
-            if cur >= total_bytes || cursor.load(Ordering::Relaxed) >= pending_indices.len() {
-                let completed_all = {
-                    let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.1.iter().all(|&b| b == 1)
-                };
-                if completed_all {
-                    break;
-                }
-            }
             std::thread::sleep(Duration::from_millis(80));
         }
     });
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) || cancel_proxy.load(Ordering::Relaxed) {
         return Err(VisionError::Cancelled);
     }
 
-    let (mut file, final_bitmap) = writer
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
-    file.flush().map_err(|source| VisionError::Io {
-        path: tmp.to_path_buf(),
-        source,
-    })?;
-    drop(file);
+    let final_ok = {
+        let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.flush().map_err(|source| VisionError::Io {
+            path: tmp.to_path_buf(),
+            source,
+        })?;
+        guard.1.iter().all(|&b| b == 1)
+    };
+    drop(writer);
 
-    if !final_bitmap.iter().all(|&b| b == 1) {
-        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    if !final_ok {
+        if let Some(err) = first_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(err);
         }
-        return Err(VisionError::Download(format!("Incomplete chunked transfer from {url}")));
+        return Err(VisionError::Download(format!(
+            "Incomplete chunked transfer from {orig_url}"
+        )));
     }
 
     drop(std::fs::remove_file(bitmap_path));
@@ -1484,69 +1579,157 @@ fn download_chunked_resumable(
     Ok(())
 }
 
-fn chunk_bounds(idx: usize, total_bytes: u64) -> (u64, u64) {
-    let start = (idx as u64).saturating_mul(PARALLEL_CHUNK_BYTES);
-    let end = start.saturating_add(PARALLEL_CHUNK_BYTES).min(total_bytes);
+/// Splits uncompleted 1 MiB sub-blocks into contiguous streaming Range leases (up to 64 MiB each).
+fn build_range_leases(bitmap: &[u8], workers: usize) -> Vec<(usize, usize)> {
+    let pending_total = bitmap.iter().filter(|&&b| b != 1).count();
+    let target_lease = pending_total
+        .div_ceil(workers.max(1))
+        .clamp(MIN_LEASE_SUBBLOCKS, MAX_LEASE_SUBBLOCKS);
+
+    let mut leases = Vec::new();
+    let mut i = 0usize;
+    while i < bitmap.len() {
+        if bitmap[i] == 1 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bitmap.len() && bitmap[i] != 1 && (i - start) < target_lease {
+            i += 1;
+        }
+        leases.push((start, i));
+    }
+    leases
+}
+
+fn subblock_bounds(idx: usize, total_bytes: u64) -> (u64, u64) {
+    let start = (idx as u64).saturating_mul(SUBBLOCK_BYTES);
+    let end = start.saturating_add(SUBBLOCK_BYTES).min(total_bytes);
     (start, end.saturating_sub(start))
 }
 
-fn fetch_chunk_with_retry(
-    agent: &ureq::Agent,
-    url: &str,
-    start: u64,
-    chunk_len: u64,
-    cancel: &AtomicBool,
-    stop_early: &AtomicBool,
-    stream_bytes: &AtomicU64,
-) -> Result<Vec<u8>, VisionError> {
-    let end = start.saturating_add(chunk_len).saturating_sub(1);
-    let range_hdr = format!("bytes={start}-{end}");
-    let mut last_err = None;
-    for _attempt in 0..2 {
+#[allow(clippy::too_many_arguments)]
+async fn run_lease_worker(
+    client: reqwest::Client,
+    orig_url: String,
+    resolved_url: Arc<Mutex<String>>,
+    leases: Arc<Vec<(usize, usize)>>,
+    cursor: Arc<AtomicUsize>,
+    total_bytes: u64,
+    tmp_path: PathBuf,
+    bitmap_path: PathBuf,
+    writer: Arc<Mutex<(File, Vec<u8>)>>,
+    stream_bytes: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    stop_early: Arc<AtomicBool>,
+    first_err: Arc<Mutex<Option<VisionError>>>,
+) {
+    loop {
         if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
-            return Err(VisionError::Cancelled);
+            return;
         }
-        match fetch_single_chunk(agent, url, &range_hdr, chunk_len, cancel, stop_early, stream_bytes) {
-            Ok(buf) => return Ok(buf),
-            Err((VisionError::Cancelled, added)) => {
-                if added > 0 {
-                    stream_bytes.fetch_sub(added, Ordering::Relaxed);
-                }
-                return Err(VisionError::Cancelled);
+        let pos = cursor.fetch_add(1, Ordering::Relaxed);
+        let Some(&(sub_start, sub_end)) = leases.get(pos) else {
+            return;
+        };
+
+        let mut last_err = None;
+        let mut completed_lease = false;
+        for attempt in 0..2 {
+            if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
+                return;
             }
-            Err((err, added)) => {
-                if added > 0 {
-                    stream_bytes.fetch_sub(added, Ordering::Relaxed);
+            let target_url = if attempt == 0 {
+                resolved_url
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            } else {
+                orig_url.clone()
+            };
+            match stream_one_lease(
+                &client,
+                &target_url,
+                &orig_url,
+                sub_start,
+                sub_end,
+                total_bytes,
+                &tmp_path,
+                &bitmap_path,
+                &writer,
+                &stream_bytes,
+                &cancel,
+                &stop_early,
+            )
+            .await
+            {
+                Ok(final_url) => {
+                    if final_url != target_url {
+                        *resolved_url.lock().unwrap_or_else(|e| e.into_inner()) = final_url;
+                    }
+                    completed_lease = true;
+                    break;
                 }
-                last_err = Some(err);
+                Err((VisionError::Cancelled, _)) => return,
+                Err((err, uncommitted)) => {
+                    if uncommitted > 0 {
+                        stream_bytes.fetch_sub(uncommitted, Ordering::Relaxed);
+                    }
+                    last_err = Some(err);
+                }
             }
+        }
+        if !completed_lease {
+            if let Some(err) = last_err {
+                set_first_error(&first_err, err);
+            }
+            stop_early.store(true, Ordering::Relaxed);
+            return;
         }
     }
-    Err(last_err.unwrap_or_else(|| VisionError::Download(format!("Failed chunk {start}-{end}"))))
 }
 
-fn set_first_error(slot: &Mutex<Option<VisionError>>, err: VisionError) {
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(err);
-    }
-}
-
-fn fetch_single_chunk(
-    agent: &ureq::Agent,
+#[allow(clippy::too_many_arguments)]
+async fn stream_one_lease(
+    client: &reqwest::Client,
     url: &str,
-    range_hdr: &str,
-    expected_len: u64,
-    cancel: &AtomicBool,
-    stop_early: &AtomicBool,
-    stream_bytes: &AtomicU64,
-) -> Result<Vec<u8>, (VisionError, u64)> {
-    let resp = agent
+    orig_url: &str,
+    sub_start: usize,
+    sub_end: usize,
+    total_bytes: u64,
+    tmp_path: &Path,
+    bitmap_path: &Path,
+    writer: &Arc<Mutex<(File, Vec<u8>)>>,
+    stream_bytes: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    stop_early: &Arc<AtomicBool>,
+) -> Result<String, (VisionError, u64)> {
+    // Skip any leading sub-blocks already committed on an earlier attempt.
+    let first_pending = {
+        let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idx = sub_start;
+        while idx < sub_end && guard.1[idx] == 1 {
+            idx += 1;
+        }
+        idx
+    };
+    if first_pending >= sub_end {
+        return Ok(url.to_string());
+    }
+
+    let byte_start = subblock_bounds(first_pending, total_bytes).0;
+    let (last_start, last_len) = subblock_bounds(sub_end - 1, total_bytes);
+    let byte_end = last_start.saturating_add(last_len).saturating_sub(1);
+    let range_hdr = format!("bytes={byte_start}-{byte_end}");
+
+    let mut resp = client
         .get(url)
-        .header("User-Agent", user_agent_for_url(url))
-        .header("Range", range_hdr)
-        .call()
+        .header("User-Agent", user_agent_for_url(orig_url))
+        .header("Range", &range_hdr)
+        .send()
+        .await
         .map_err(|err| (VisionError::Download(format!("GET {url}: {err}")), 0))?;
+
     let status = resp.status().as_u16();
     if status != 206 {
         return Err((
@@ -1554,39 +1737,82 @@ fn fetch_single_chunk(
             0,
         ));
     }
+    let final_url = resp.url().as_str().to_string();
 
-    let mut out = Vec::with_capacity(expected_len as usize);
-    let mut reader = resp.into_body().into_reader();
-    let mut buf = [0u8; 64 * 1024];
-    let mut added: u64 = 0;
+    let mut cur_sub = first_pending;
+    let mut sub_buf: Vec<u8> = Vec::with_capacity(SUBBLOCK_BYTES as usize + 64 * 1024);
+    let mut uncommitted: u64 = 0;
 
-    loop {
+    while cur_sub < sub_end {
         if cancel.load(Ordering::Relaxed) || stop_early.load(Ordering::Relaxed) {
-            return Err((VisionError::Download("Aborted chunk".to_string()), added));
+            return Err((VisionError::Cancelled, uncommitted));
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| (VisionError::Download(format!("Read {url}: {err}")), added))?;
-        if n == 0 {
+        let next = resp.chunk().await.map_err(|err| {
+            (
+                VisionError::Download(format!("Read {url}: {err}")),
+                uncommitted,
+            )
+        })?;
+        let Some(chunk) = next else {
             break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        let inc = n as u64;
-        added = added.saturating_add(inc);
+        };
+        let inc = chunk.len() as u64;
+        uncommitted = uncommitted.saturating_add(inc);
         stream_bytes.fetch_add(inc, Ordering::Relaxed);
+        sub_buf.extend_from_slice(&chunk);
+
+        while cur_sub < sub_end {
+            let (sub_offset, sub_expected_u64) = subblock_bounds(cur_sub, total_bytes);
+            let sub_expected = sub_expected_u64 as usize;
+            if sub_buf.len() < sub_expected {
+                break;
+            }
+            let tail = sub_buf.split_off(sub_expected);
+            let flush_block = std::mem::replace(&mut sub_buf, tail);
+
+            let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = guard.0.seek(SeekFrom::Start(sub_offset)) {
+                return Err((
+                    VisionError::Io {
+                        path: tmp_path.to_path_buf(),
+                        source: err,
+                    },
+                    uncommitted,
+                ));
+            }
+            if let Err(err) = guard.0.write_all(&flush_block) {
+                return Err((
+                    VisionError::Io {
+                        path: tmp_path.to_path_buf(),
+                        source: err,
+                    },
+                    uncommitted,
+                ));
+            }
+            guard.1[cur_sub] = 1;
+            drop(std::fs::write(bitmap_path, &guard.1));
+            uncommitted = uncommitted.saturating_sub(sub_expected_u64);
+            cur_sub += 1;
+        }
     }
 
-    if out.len() as u64 != expected_len {
+    if cur_sub < sub_end {
         return Err((
             VisionError::Download(format!(
-                "Chunk size mismatch ({} vs expected {}) from {url}",
-                out.len(),
-                expected_len
+                "Lease truncated at subblock {cur_sub}/{sub_end} from {url}"
             )),
-            added,
+            uncommitted,
         ));
     }
-    Ok(out)
+
+    Ok(final_url)
+}
+
+fn set_first_error(slot: &Mutex<Option<VisionError>>, err: VisionError) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(err);
+    }
 }
 
 fn extract_archive(
@@ -1701,10 +1927,7 @@ fn extract_archive(
         if dest.exists() {
             drop(std::fs::remove_file(&dest));
         }
-        std::fs::rename(&tmp, &dest).map_err(|source| VisionError::Io {
-            path: dest,
-            source,
-        })?;
+        std::fs::rename(&tmp, &dest).map_err(|source| VisionError::Io { path: dest, source })?;
     }
 
     Ok(())
@@ -1720,10 +1943,7 @@ fn link_shared_cuda_dlls(models_dir: &Path) -> Result<(), VisionError> {
         let src = cuda_dir.join(name);
         let dst = llama_dir.join(name);
         if src.is_file() && !dst.is_file() && std::fs::hard_link(&src, &dst).is_err() {
-            std::fs::copy(&src, &dst).map_err(|source| VisionError::Io {
-                path: dst,
-                source,
-            })?;
+            std::fs::copy(&src, &dst).map_err(|source| VisionError::Io { path: dst, source })?;
         }
     }
     Ok(())
@@ -1795,9 +2015,14 @@ fn is_ort_directml_ready(models_dir: &Path) -> bool {
 
 fn is_llama_vulkan_ready(models_dir: &Path) -> bool {
     let dir = models_dir.join("llama");
-    ["llama-server.exe", "ggml-vulkan.dll", "llama.dll", "mtmd.dll"]
-        .into_iter()
-        .all(|name| dir.join(name).is_file())
+    [
+        "llama-server.exe",
+        "ggml-vulkan.dll",
+        "llama.dll",
+        "mtmd.dll",
+    ]
+    .into_iter()
+    .all(|name| dir.join(name).is_file())
 }
 
 fn download_tmp_path(dest: &Path) -> PathBuf {

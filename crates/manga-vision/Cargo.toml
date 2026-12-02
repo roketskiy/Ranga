@@ -12,8 +12,10 @@ image = { workspace = true }
 manga-core = { workspace = true }
 ndarray = { workspace = true }
 ort = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 ureq = { workspace = true }
 zip = { workspace = true }
