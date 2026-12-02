@@ -52,7 +52,7 @@ function Invoke-Step {
 function Invoke-CheckedExe {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
-        [Parameter(Mandatory = $true)][string[]]$Arguments
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Arguments
     )
     Write-Host "    > $FilePath $($Arguments -join ' ')" -ForegroundColor DarkGray
     & $FilePath @Arguments
@@ -149,7 +149,11 @@ if (-not $SkipSmoke) {
         Invoke-CheckedExe -FilePath $cliExe -Arguments @()
         $smokeTree = Join-Path $env:TEMP "ranga-release-smoke-$PID.json"
         try {
-            Invoke-CheckedExe -FilePath $uiExe -Arguments @('--settle', '--tree', $smokeTree)
+            # Release manga-ui is a GUI-subsystem process: PowerShell's & returns without waiting.
+            $smokeProc = Start-Process -FilePath $uiExe -ArgumentList @('--settle', '--tree', $smokeTree) -Wait -PassThru
+            if ($smokeProc.ExitCode -ne 0) {
+                throw "UI smoke check failed with exit code $($smokeProc.ExitCode)"
+            }
             if (-not (Test-Path -LiteralPath $smokeTree)) {
                 throw "UI smoke check did not produce tree output: $smokeTree"
             }
