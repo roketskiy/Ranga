@@ -24,7 +24,6 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
 
 $profileDir = if ($Release) { 'release' } else { 'debug' }
-$cargoProfileArgs = if ($Release) { @('--release') } else { @() }
 $binDir = Join-Path $RepoRoot (Join-Path 'target' $profileDir)
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot 'dist'
@@ -35,7 +34,11 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 if (-not $SkipAppBuild) {
     Write-Host "==> Building manga-ui and manga-cli ($profileDir) via cargo gc" -ForegroundColor Cyan
-    & cargo gc build @cargoProfileArgs -p manga-ui -p manga-cli
+    if ($Release) {
+        & cargo gc build --release -p manga-ui -p manga-cli
+    } else {
+        & cargo gc build -p manga-ui -p manga-cli
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "cargo gc build failed with exit code $LASTEXITCODE"
     }
@@ -101,7 +104,11 @@ try {
             $env:RUSTFLAGS = "$prevRustflags -C target-feature=+crt-static"
         }
     }
-    & cargo gc build @cargoProfileArgs -p manga-setup
+    if ($Release) {
+        & cargo gc build --release -p manga-setup
+    } else {
+        & cargo gc build -p manga-setup
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "cargo gc build -p manga-setup failed with exit code $LASTEXITCODE"
     }
