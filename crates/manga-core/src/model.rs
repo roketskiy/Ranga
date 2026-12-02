@@ -197,7 +197,7 @@ pub struct BubbleRegion {
 }
 
 impl BubbleRegion {
-    /// Returns `true` when this bubble only holds symbols/hearts, empty OCR, or pure vocal interjections
+    /// Returns `true` when this bubble only holds symbols/hearts or empty OCR
     /// that should remain untouched in the original manga artwork.
     #[must_use]
     pub fn should_preserve_original(&self) -> bool {
@@ -205,7 +205,8 @@ impl BubbleRegion {
     }
 }
 
-/// Classifies OCR text that has no semantic dialogue to translate (hearts, punctuation, or pure interjections).
+/// Classifies OCR text that has no semantic dialogue to translate (hearts, punctuation, or empty marks).
+/// Kana interjections are ordinary dialogue and stay translatable.
 #[must_use]
 pub fn is_non_dialogue_text(text: &str) -> bool {
     let trimmed = text.trim();
@@ -216,17 +217,13 @@ pub fn is_non_dialogue_text(text: &str) -> bool {
         return false;
     }
 
-    let mut kana_norm = String::new();
-    let mut had_katakana = false;
+    let mut has_kana = false;
     let mut latin_count = 0usize;
     let mut digit_count = 0usize;
 
     for ch in trimmed.chars() {
-        if ('\u{30A1}'..='\u{30F6}').contains(&ch) {
-            had_katakana = true;
-        }
-        if let Some(hira) = normalize_kana_to_hiragana(ch) {
-            kana_norm.push(hira);
+        if ('\u{3041}'..='\u{3096}').contains(&ch) || ('\u{30A1}'..='\u{30F6}').contains(&ch) {
+            has_kana = true;
         } else if ch.is_ascii_alphabetic() {
             latin_count += 1;
         } else if ch.is_ascii_digit() {
@@ -234,110 +231,15 @@ pub fn is_non_dialogue_text(text: &str) -> bool {
         }
     }
 
-    if kana_norm.is_empty() {
-        return latin_count <= 1 && digit_count == 0;
-    }
-    if latin_count > 0 || digit_count > 0 {
+    if has_kana {
         return false;
     }
-
-    is_pure_interjection_kana(&kana_norm, had_katakana)
+    latin_count <= 1 && digit_count == 0
 }
 
 fn is_kanji_char(ch: char) -> bool {
     matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '々')
 }
-
-fn normalize_kana_to_hiragana(ch: char) -> Option<char> {
-    if ('\u{3041}'..='\u{3096}').contains(&ch) {
-        Some(ch)
-    } else if ('\u{30A1}'..='\u{30F6}').contains(&ch) {
-        char::from_u32(ch as u32 - 0x60)
-    } else {
-        None
-    }
-}
-
-fn is_pure_interjection_kana(kana: &str, had_katakana: bool) -> bool {
-    let char_count = kana.chars().count();
-    if char_count <= 1 {
-        return true;
-    }
-    if had_katakana && char_count <= 3 {
-        let mut iter = kana.chars();
-        if let Some(first) = iter.next()
-            && iter.all(|c| c == first)
-        {
-            return true;
-        }
-    }
-
-    let has_small_vowel_or_sokuon = kana
-        .chars()
-        .any(|c| matches!(c, 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ゃ' | 'ゅ' | 'ょ' | 'っ'));
-    let folded = collapse_kana_runs(kana);
-    let stem = folded.trim_end_matches('っ');
-
-    matches!(
-        stem,
-        "あ" | "う"
-            | "お"
-            | "ん"
-            | "あは"
-            | "あはは"
-            | "あん"
-            | "ああん"
-            | "あはん"
-            | "んあ"
-            | "んん"
-            | "んふ"
-            | "んふふ"
-            | "はあ"
-            | "はあはあ"
-            | "ひい"
-            | "ふう"
-            | "ふうふう"
-            | "へえ"
-            | "ほう"
-            | "くう"
-            | "ぐう"
-            | "きゃ"
-            | "ぎゃ"
-            | "わあ"
-            | "うわ"
-            | "うわあ"
-            | "まあ"
-            | "ぜえ"
-            | "ぜえぜえ"
-    ) || (has_small_vowel_or_sokuon
-        && matches!(
-            stem,
-            "あ" | "い" | "う" | "え" | "お" | "ん" | "は" | "ひ" | "ふ" | "ふふ" | "へ" | "ほ" | "く" | "ぐ" | "ち" | "わ"
-        ))
-}
-
-fn collapse_kana_runs(kana: &str) -> String {
-    let mut out = String::with_capacity(kana.len());
-    let mut prev: Option<char> = None;
-    for raw in kana.chars() {
-        let ch = match raw {
-            'ぁ' => 'あ',
-            'ぃ' => 'い',
-            'ぅ' => 'う',
-            'ぇ' => 'え',
-            'ぉ' => 'お',
-            other => other,
-        };
-        let collapsible = matches!(ch, 'あ' | 'い' | 'う' | 'え' | 'お' | 'ん');
-        if collapsible && prev == Some(ch) {
-            continue;
-        }
-        out.push(ch);
-        prev = Some(ch);
-    }
-    out
-}
-
 /// Processing stage of a single manga page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageStage {

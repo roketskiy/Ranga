@@ -1279,7 +1279,7 @@ fn build_bubble_card(
 
     if preserved {
         card = card.child(
-            text("纯语气词或表情符号，已保持原图不变")
+            text("纯表情符号或空标记，已保持原图不变")
                 .font(k.ty.caption())
                 .color(c.text_faint),
         );

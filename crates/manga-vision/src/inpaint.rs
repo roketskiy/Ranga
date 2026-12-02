@@ -22,7 +22,7 @@ use crate::VisionError;
 use crate::runtime::ModelPaths;
 use crate::runtime::build_session;
 
-/// Controls whether post-OCR non-dialogue bubbles (hearts, symbols, pure interjections) are kept untouched.
+/// Controls whether post-OCR non-dialogue bubbles (hearts, symbols, empty marks) are kept untouched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NonDialoguePolicy {
     EraseAll,
