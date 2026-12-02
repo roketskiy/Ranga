@@ -82,7 +82,7 @@ Ranga downloads CUDA 12.9 and cuDNN 9 from NVIDIA's official Windows `.whl` pack
 
 ```text
 <app-dir>/
-├── manga-ui.exe
+├── Ranga.exe
 ├── manga-cli.exe
 ├── uninstall.exe
 ├── install.json

@@ -334,7 +334,7 @@ pub fn has_existing_models(install_dir: &Path) -> bool {
     install_dir.join("models").is_dir()
 }
 
-/// Launches the installed `manga-ui.exe` inside `install_dir`.
+/// Launches the installed `Ranga.exe` inside `install_dir`.
 pub fn launch_installed_app(install_dir: &Path) -> Result<(), InstallError> {
     let exe = install_dir.join(UI_EXE_NAME);
     win::spawn_detached(&exe, Some(install_dir), &[])

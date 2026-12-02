@@ -261,7 +261,7 @@ impl SetupState {
         });
     }
 
-    /// Launches the installed `manga-ui.exe` and returns `true` when launch succeeded.
+    /// Launches the installed `Ranga.exe` and returns `true` when launch succeeded.
     pub fn launch_installed(&mut self) -> bool {
         let dir = self.install_dir();
         if let Err(err) = launch_installed_app(&dir) {
@@ -328,7 +328,7 @@ impl SetupState {
         self.stage = SetupStage::Installing;
         self.progress = 0.64;
         self.phase_label = "正在写入程序文件".to_string();
-        self.detail_label = "正在写入 manga-ui.exe".to_string();
+        self.detail_label = "正在写入 Ranga.exe".to_string();
     }
 
     /// Previews the done stage for visual verification scenes.

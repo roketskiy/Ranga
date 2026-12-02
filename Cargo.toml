@@ -43,6 +43,7 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync"] }
 ureq = { version = "3", features = ["json"] }
 windows-registry = "0.6.1"
+winresource = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [patch.crates-io]

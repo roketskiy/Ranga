@@ -13,12 +13,12 @@ use crate::error::InstallError;
 /// Product display name used in shortcuts and Windows Apps & features.
 pub const PRODUCT_NAME: &str = "Ranga";
 /// Main desktop UI binary filename.
-pub const UI_EXE_NAME: &str = "manga-ui.exe";
+pub const UI_EXE_NAME: &str = "Ranga.exe";
 /// CLI binary filename.
 pub const CLI_EXE_NAME: &str = "manga-cli.exe";
 /// Uninstaller binary filename stored inside the managed install folder.
 pub const UNINSTALL_EXE_NAME: &str = "uninstall.exe";
-/// Installation receipt marker written beside `manga-ui.exe`.
+/// Installation receipt marker written beside `Ranga.exe`.
 pub const INSTALL_RECEIPT_FILE: &str = "install.json";
 
 /// Persistent installation metadata identifying a managed Ranga installation.

@@ -82,7 +82,7 @@ CUDA 12.9 与 cuDNN 9 运行库直接从 PyPI 上的 NVIDIA 官方 Windows `.whl
 
 ```text
 <安装目录>/
-├── manga-ui.exe
+├── Ranga.exe
 ├── manga-cli.exe
 ├── uninstall.exe
 ├── install.json

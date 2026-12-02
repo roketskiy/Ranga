@@ -13,3 +13,6 @@ manga-install = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true }
 rune-theme-opencode = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }

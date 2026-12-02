@@ -4,6 +4,10 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "Ranga"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 
@@ -19,3 +23,6 @@ rune = { workspace = true }
 rune-kit = { workspace = true }
 rune-theme-opencode = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }

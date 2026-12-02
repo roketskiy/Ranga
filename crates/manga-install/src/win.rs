@@ -167,21 +167,23 @@ pub fn stop_running_app_in_dir(install_dir: &Path, wait_timeout: Duration) {
     #[cfg(windows)]
     {
         let _ = install_dir;
-        for image in [UI_EXE_NAME, "llama-server.exe"] {
+        for image in [UI_EXE_NAME, "manga-ui.exe", "llama-server.exe"] {
             let mut cmd = Command::new("taskkill");
             configure_hidden_command(&mut cmd);
             drop(cmd.args(["/IM", image, "/T"]).output());
         }
         let deadline = Instant::now() + wait_timeout;
         while Instant::now() < deadline {
-            if !is_image_running(UI_EXE_NAME) {
+            if !is_image_running(UI_EXE_NAME) && !is_image_running("manga-ui.exe") {
                 return;
             }
             thread::sleep(Duration::from_millis(120));
         }
-        let mut force = Command::new("taskkill");
-        configure_hidden_command(&mut force);
-        drop(force.args(["/F", "/IM", UI_EXE_NAME, "/T"]).output());
+        for image in [UI_EXE_NAME, "manga-ui.exe"] {
+            let mut force = Command::new("taskkill");
+            configure_hidden_command(&mut force);
+            drop(force.args(["/F", "/IM", image, "/T"]).output());
+        }
         thread::sleep(Duration::from_millis(250));
     }
     #[cfg(not(windows))]
@@ -279,7 +281,7 @@ fn write_uninstall_registry(
         .create(UNINSTALL_REG_SUBKEY)
         .map_err(|e| InstallError::System(format!("写入卸载注册表失败: {e}")))?;
     let install_str = install_dir.to_string_lossy().into_owned();
-    let icon_str = exe.to_string_lossy().into_owned();
+    let icon_str = format!("{},0", exe.display());
     let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_exe.display());
 
     key.set_string("DisplayName", PRODUCT_NAME)

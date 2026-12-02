@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds the lightweight Mac-style `Ranga-Setup.exe` installer from compiled `manga-ui.exe` + `manga-cli.exe`.
+    Builds the lightweight Mac-style `Ranga-Setup.exe` installer from compiled `Ranga.exe` + `manga-cli.exe`.
 
 .DESCRIPTION
     Packages only the lightweight application binaries into a `.zip` payload (excluding `models/`),
@@ -44,7 +44,7 @@ if (-not $SkipAppBuild) {
     }
 }
 
-$uiExe = Join-Path $binDir 'manga-ui.exe'
+$uiExe = Join-Path $binDir 'Ranga.exe'
 $cliExe = Join-Path $binDir 'manga-cli.exe'
 foreach ($req in @($uiExe, $cliExe)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
@@ -62,7 +62,7 @@ if (Test-Path -LiteralPath $payloadZip) {
 }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Copy-Item -LiteralPath $uiExe -Destination (Join-Path $stageDir 'manga-ui.exe') -Force
+Copy-Item -LiteralPath $uiExe -Destination (Join-Path $stageDir 'Ranga.exe') -Force
 Copy-Item -LiteralPath $cliExe -Destination (Join-Path $stageDir 'manga-cli.exe') -Force
 foreach ($doc in @('LICENSE')) {
     $src = Join-Path $RepoRoot $doc

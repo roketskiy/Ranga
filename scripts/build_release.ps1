@@ -106,7 +106,7 @@ $packageName = "Ranga-v$version-$timestamp-$gitSha-win64"
 $outBase = if ([System.IO.Path]::IsPathRooted($OutRoot)) { $OutRoot } else { Join-Path $RepoRoot $OutRoot }
 $stageDir = Join-Path $outBase $packageName
 $releaseDir = Join-Path $RepoRoot 'target\release'
-$uiExe = Join-Path $releaseDir 'manga-ui.exe'
+$uiExe = Join-Path $releaseDir 'Ranga.exe'
 $cliExe = Join-Path $releaseDir 'manga-cli.exe'
 
 Write-Host "Ranga Release Builder" -ForegroundColor Green
@@ -171,7 +171,7 @@ Invoke-Step -Title "Staging release package ($packageName)" -Action {
     }
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-    Copy-Item -LiteralPath $uiExe -Destination (Join-Path $stageDir 'manga-ui.exe') -Force
+    Copy-Item -LiteralPath $uiExe -Destination (Join-Path $stageDir 'Ranga.exe') -Force
     Copy-Item -LiteralPath $cliExe -Destination (Join-Path $stageDir 'manga-cli.exe') -Force
 
     $modelsSrc = Join-Path $RepoRoot 'models'
@@ -197,8 +197,8 @@ Invoke-Step -Title "Staging release package ($packageName)" -Action {
         "Bundle Mode: $Bundle"
         ""
         "Notes:"
-        "- Double-click manga-ui.exe to launch the desktop workbench."
-        "- If Bundle Mode is 'none', run Ranga-Setup.exe or double-click manga-ui.exe to download CUDA/DirectML/models from the built-in setup screen."
+        "- Double-click Ranga.exe to launch the desktop workbench."
+        "- If Bundle Mode is 'none', run Ranga-Setup.exe or double-click Ranga.exe to download CUDA/DirectML/models from the built-in setup screen."
     )
     Set-Content -LiteralPath (Join-Path $stageDir 'RELEASE_INFO.txt') -Value $infoLines -Encoding UTF8
 }
