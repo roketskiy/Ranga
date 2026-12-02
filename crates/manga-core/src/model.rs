@@ -31,11 +31,6 @@ pub fn resolve_project_root() -> PathBuf {
             || models.join("bubble-det.onnx").is_file()
             || models.join("Hy-MT3-1.8B-Q8_0.gguf").is_file()
     };
-    if let Ok(cwd) = std::env::current_dir()
-        && has_bundle(&cwd)
-    {
-        return cwd;
-    }
     if let Ok(exe) = std::env::current_exe() {
         let in_cargo_target = exe
             .parent()
@@ -44,6 +39,16 @@ pub fn resolve_project_root() -> PathBuf {
             && exe
                 .ancestors()
                 .any(|a| a.file_name().is_some_and(|n| n == "target"));
+        if !in_cargo_target
+            && let Some(dir) = exe.parent()
+        {
+            return dir.to_path_buf();
+        }
+        if let Ok(cwd) = std::env::current_dir()
+            && has_bundle(&cwd)
+        {
+            return cwd;
+        }
         if in_cargo_target {
             for ancestor in exe.ancestors().skip(1).take(4) {
                 if has_bundle(ancestor) {
@@ -54,6 +59,11 @@ pub fn resolve_project_root() -> PathBuf {
         if let Some(dir) = exe.parent() {
             return dir.to_path_buf();
         }
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && has_bundle(&cwd)
+    {
+        return cwd;
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
