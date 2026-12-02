@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-windows:
+    name: Windows Clippy, Test & Binary Smoke
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run Clippy (--all-targets -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suites
+        run: cargo test --workspace
+
+      - name: Build Debug binaries and verify Windows resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build -p manga-cli -p manga-ui -p manga-setup
+          if ($LASTEXITCODE -ne 0) { throw "Debug build failed ($LASTEXITCODE)" }
+
+          & .\target\debug\manga-cli.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "manga-cli --help failed ($LASTEXITCODE)" }
+
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class CiWinIconProbe {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+          }
+          '@
+
+          foreach ($item in @(
+              @{ Path = '.\target\debug\Ranga.exe'; Product = 'Ranga'; Desc = 'Ranga' },
+              @{ Path = '.\target\debug\manga-cli.exe'; Product = 'Ranga'; Desc = 'Ranga CLI' },
+              @{ Path = '.\target\debug\manga-setup.exe'; Product = 'Ranga'; Desc = 'Ranga Setup' }
+          )) {
+              $full = (Resolve-Path -LiteralPath $item.Path).Path
+              $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($full)
+              $cnt = [CiWinIconProbe]::ExtractIconExW($full, -1, $null, $null, 0)
+              if ($vi.ProductName -ne $item.Product -or $vi.FileDescription -ne $item.Desc) {
+                  throw "Unexpected PE metadata on $($item.Path): ProductName='$($vi.ProductName)' FileDescription='$($vi.FileDescription)'"
+              }
+              if ($cnt -lt 1) {
+                  throw "Missing embedded icon resource in $($item.Path)"
+              }
+              Write-Host "OK $($item.Path): ProductName='$($vi.ProductName)' FileDescription='$($vi.FileDescription)' Icons=$cnt"
+          }

@@ -232,6 +232,7 @@ pub fn download_and_stage_update(
         };
         on_progress(0.75 + frac * 0.20, &format!("正在解压 {name}"));
     })?;
+    normalize_staged_root(&staged_dir)?;
 
     let staged_ui_exe = staged_dir.join(UI_EXE_NAME);
     if !staged_ui_exe.is_file() {
@@ -580,4 +581,44 @@ fn download_verified_archive(
         url: release.download_url.clone(),
         reason: last_err,
     })
+}
+
+/// Flattens a single nested wrapper folder inside `staged_dir` when portable `.zip` archives wrap files.
+fn normalize_staged_root(staged_dir: &Path) -> Result<(), InstallError> {
+    if staged_dir.join(UI_EXE_NAME).is_file() {
+        return Ok(());
+    }
+    let entries: Vec<PathBuf> = std::fs::read_dir(staged_dir)
+        .map_err(|source| InstallError::Io {
+            path: staged_dir.to_path_buf(),
+            source,
+        })?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .collect();
+    if entries.len() != 1 || !entries[0].is_dir() || !entries[0].join(UI_EXE_NAME).is_file() {
+        return Ok(());
+    }
+
+    let wrapper = staged_dir.join(format!(".ranga-unwrap-{}", std::process::id()));
+    std::fs::rename(&entries[0], &wrapper).map_err(|source| InstallError::Io {
+        path: entries[0].clone(),
+        source,
+    })?;
+    for child in std::fs::read_dir(&wrapper).map_err(|source| InstallError::Io {
+        path: wrapper.clone(),
+        source,
+    })? {
+        let child = child.map_err(|source| InstallError::Io {
+            path: wrapper.clone(),
+            source,
+        })?;
+        let Some(name) = child.path().file_name().map(ToOwned::to_owned) else {
+            continue;
+        };
+        let dst = staged_dir.join(name);
+        std::fs::rename(child.path(), &dst)
+            .map_err(|source| InstallError::Io { path: dst, source })?;
+    }
+    drop(std::fs::remove_dir_all(&wrapper));
+    Ok(())
 }

@@ -24,6 +24,8 @@ param(
 
     [switch]$CleanUnused,
 
+    [switch]$UseCargo,
+
     [switch]$DryRun,
 
     [string]$OutRoot = 'dist'
@@ -116,26 +118,30 @@ Write-Host "  Bundle   : $Bundle"
 Write-Host "  Zip      : $Zip"
 Write-Host "  StageDir : $stageDir"
 
-# Verify cargo gc is available.
-$null = & cargo gc --version 2>$null
-if ($LASTEXITCODE -ne 0) {
-    throw "Required tool 'cargo gc' is not available. Please install or add cargo-gc to PATH."
+if (-not $UseCargo) {
+    # Verify cargo gc is available for local developer builds.
+    $null = & cargo gc --version 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Required tool 'cargo gc' is not available. Please install or add cargo-gc to PATH, or pass -UseCargo on CI."
+    }
 }
 
-if ($CleanUnused) {
+$cargoPrefix = if ($UseCargo) { @() } else { @('gc') }
+
+if ($CleanUnused -and -not $UseCargo) {
     Invoke-Step -Title 'Cleaning unused Cargo build artifacts (cargo gc --unused)' -Action {
         Invoke-CheckedExe -FilePath 'cargo' -Arguments @('gc', '--unused')
     }
 }
 
 if (-not $SkipCheck) {
-    Invoke-Step -Title 'Running workspace clippy check (cargo gc clippy)' -Action {
-        Invoke-CheckedExe -FilePath 'cargo' -Arguments @('gc', 'clippy', '--all-targets', '--', '-D', 'warnings')
+    Invoke-Step -Title 'Running workspace clippy check' -Action {
+        Invoke-CheckedExe -FilePath 'cargo' -Arguments ($cargoPrefix + @('clippy', '--all-targets', '--', '-D', 'warnings'))
     }
 }
 
-Invoke-Step -Title 'Building Release binaries (manga-ui & manga-cli)' -Action {
-    Invoke-CheckedExe -FilePath 'cargo' -Arguments @('gc', 'build', '--release', '-p', 'manga-ui', '-p', 'manga-cli')
+Invoke-Step -Title 'Building Release binaries (Ranga & manga-cli)' -Action {
+    Invoke-CheckedExe -FilePath 'cargo' -Arguments ($cargoPrefix + @('build', '--release', '-p', 'manga-ui', '-p', 'manga-cli'))
     if (-not (Test-Path -LiteralPath $uiExe)) {
         throw "Missing compiled binary: $uiExe"
     }
@@ -206,7 +212,7 @@ Invoke-Step -Title "Staging release package ($packageName)" -Action {
 Invoke-Step -Title 'Building lightweight Mac-style installer (Ranga-Setup.exe)' -Action {
     $setupOutName = "Ranga-v$version-$timestamp-$gitSha-win64-Setup.exe"
     $setupScript = Join-Path $PSScriptRoot 'build_setup.ps1'
-    & $setupScript -Release -SkipAppBuild -StaticCrt -OutDir $outBase -SetupName $setupOutName
+    & $setupScript -Release -SkipAppBuild -StaticCrt -UseCargo:$UseCargo -OutDir $outBase -SetupName $setupOutName
     if ($LASTEXITCODE -ne 0) {
         throw "build_setup.ps1 failed with exit code $LASTEXITCODE"
     }

@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Mark release as pre-release (tag pushes only)
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RANGA_UPDATE_REPO: ${{ github.repository }}
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVersion = '${{ github.ref_name }}'.TrimStart('v', 'V')
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          $m = [regex]::Match($cargoToml, '(?m)^\s*version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'Failed to parse workspace version from Cargo.toml' }
+          $crateVersion = $m.Groups[1].Value
+          if ($tagVersion -ne $crateVersion) {
+              throw "Tag version '$tagVersion' does not match Cargo.toml version '$crateVersion'"
+          }
+          Write-Host "Verified release version: v$crateVersion"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run Clippy gate
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Release portable ZIP and Mac-style Setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\build_release.ps1 -Zip -UseCargo -SkipCheck -SkipSmoke -OutRoot 'dist'
+          if ($LASTEXITCODE -ne 0) { throw "build_release.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Verify Release artifacts E2E (silent install, PE icon/name, ZIP, uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem -LiteralPath 'dist' -Filter 'Ranga-v*-win64-Setup.exe' -File)
+          $zip = @(Get-ChildItem -LiteralPath 'dist' -Filter 'Ranga-v*-win64.zip' -File)
+          if ($setup.Count -ne 1) { throw "Expected 1 Setup.exe under dist/, found $($setup.Count)" }
+          if ($zip.Count -ne 1) { throw "Expected 1 portable .zip under dist/, found $($zip.Count)" }
+
+          $verifyRoot = Join-Path $env:RUNNER_TEMP 'ranga-release-e2e'
+          if (Test-Path -LiteralPath $verifyRoot) { Remove-Item -LiteralPath $verifyRoot -Recurse -Force }
+          $installDir = Join-Path $verifyRoot 'app'
+          $zipExtractDir = Join-Path $verifyRoot 'zip'
+
+          $inst = Start-Process -FilePath $setup[0].FullName -ArgumentList @('--silent', '--dir', $installDir, '--no-register') -Wait -PassThru
+          if ($inst.ExitCode -ne 0) { throw "Setup silent install failed ($($inst.ExitCode))" }
+
+          $rangaExe = Join-Path $installDir 'Ranga.exe'
+          $cliExe = Join-Path $installDir 'manga-cli.exe'
+          $uninstExe = Join-Path $installDir 'uninstall.exe'
+          $receipt = Join-Path $installDir 'install.json'
+          foreach ($f in @($rangaExe, $cliExe, $uninstExe, $receipt)) {
+              if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Missing installed file: $f" }
+          }
+
+          & $cliExe --help
+          if ($LASTEXITCODE -ne 0) { throw "Installed manga-cli --help failed ($LASTEXITCODE)" }
+
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class RelWinIconProbe {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+          }
+          '@
+          foreach ($item in @(
+              @{ Path = $rangaExe; Product = 'Ranga'; Desc = 'Ranga' },
+              @{ Path = $cliExe; Product = 'Ranga'; Desc = 'Ranga CLI' },
+              @{ Path = $uninstExe; Product = 'Ranga'; Desc = 'Ranga Setup' },
+              @{ Path = $setup[0].FullName; Product = 'Ranga'; Desc = 'Ranga Setup' }
+          )) {
+              $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($item.Path)
+              $cnt = [RelWinIconProbe]::ExtractIconExW($item.Path, -1, $null, $null, 0)
+              if ($vi.ProductName -ne $item.Product -or $vi.FileDescription -ne $item.Desc -or $cnt -lt 1) {
+                  throw "Invalid PE resources on $($item.Path): ProductName='$($vi.ProductName)' FileDescription='$($vi.FileDescription)' Icons=$cnt"
+              }
+          }
+
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $zipExtractDir -Force
+          $zipExe = Get-ChildItem -LiteralPath $zipExtractDir -Recurse -Filter 'Ranga.exe' -File
+          if ($zipExe.Count -ne 1) { throw "Expected 1 Ranga.exe in portable zip, found $($zipExe.Count)" }
+
+          $uninst = Start-Process -FilePath $uninstExe -ArgumentList @('--uninstall', '--silent', '--dir', $installDir, '--no-register', '--remove-models') -Wait -PassThru
+          if ($uninst.ExitCode -ne 0) { throw "Silent uninstall failed ($($uninst.ExitCode))" }
+          Start-Sleep -Seconds 2
+          if (Test-Path -LiteralPath $rangaExe) { throw "Ranga.exe remained after uninstall: $rangaExe" }
+
+          Remove-Item -LiteralPath $verifyRoot -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Release E2E verification passed cleanly."
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifacts = @(
+              Get-ChildItem -LiteralPath 'dist' -Filter 'Ranga-v*-win64-Setup.exe' -File
+              Get-ChildItem -LiteralPath 'dist' -Filter 'Ranga-v*-win64.zip' -File
+          ) | Sort-Object Name
+          $lines = foreach ($file in $artifacts) {
+              $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($file.Name)"
+          }
+          $sumsPath = Join-Path 'dist' 'SHA256SUMS.txt'
+          Set-Content -LiteralPath $sumsPath -Value $lines -Encoding ASCII
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ranga-win64-${{ github.ref_name }}
+          retention-days: 14
+          path: |
+            dist/Ranga-v*-win64-Setup.exe
+            dist/Ranga-v*-win64.zip
+            dist/SHA256SUMS.txt
+
+      - name: Determine release flags
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: rel_flags
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $isPre = ($tag -match '-') -or ('${{ inputs.prerelease }}' -eq 'true')
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.rel_flags.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            dist/Ranga-v*-win64-Setup.exe
+            dist/Ranga-v*-win64.zip
+            dist/SHA256SUMS.txt

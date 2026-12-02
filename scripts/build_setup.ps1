@@ -12,6 +12,7 @@ param(
     [switch]$Release,
     [switch]$SkipAppBuild,
     [switch]$StaticCrt,
+    [switch]$UseCargo,
     [string]$OutDir = '',
     [string]$SetupName = 'Ranga-Setup.exe'
 )
@@ -23,6 +24,18 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
 
+function Invoke-Cargo {
+    param([Parameter(Mandatory = $true)][string[]]$CargoArgs)
+    if ($UseCargo) {
+        & cargo @CargoArgs
+    } else {
+        & cargo gc @CargoArgs
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo failed with exit code ${LASTEXITCODE}: $($CargoArgs -join ' ')"
+    }
+}
+
 $profileDir = if ($Release) { 'release' } else { 'debug' }
 $binDir = Join-Path $RepoRoot (Join-Path 'target' $profileDir)
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
@@ -33,14 +46,12 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 if (-not $SkipAppBuild) {
-    Write-Host "==> Building manga-ui and manga-cli ($profileDir) via cargo gc" -ForegroundColor Cyan
+    $cargoTool = if ($UseCargo) { 'cargo' } else { 'cargo gc' }
+    Write-Host "==> Building Ranga and manga-cli ($profileDir) via $cargoTool" -ForegroundColor Cyan
     if ($Release) {
-        & cargo gc build --release -p manga-ui -p manga-cli
+        Invoke-Cargo @('build', '--release', '-p', 'manga-ui', '-p', 'manga-cli')
     } else {
-        & cargo gc build -p manga-ui -p manga-cli
-    }
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo gc build failed with exit code $LASTEXITCODE"
+        Invoke-Cargo @('build', '-p', 'manga-ui', '-p', 'manga-cli')
     }
 }
 
@@ -105,12 +116,9 @@ try {
         }
     }
     if ($Release) {
-        & cargo gc build --release -p manga-setup
+        Invoke-Cargo @('build', '--release', '-p', 'manga-setup')
     } else {
-        & cargo gc build -p manga-setup
-    }
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo gc build -p manga-setup failed with exit code $LASTEXITCODE"
+        Invoke-Cargo @('build', '-p', 'manga-setup')
     }
 } finally {
     if ($null -eq $prevPayload) {

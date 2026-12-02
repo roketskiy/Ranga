@@ -152,6 +152,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Bundl
 
 Pass `-Bundle dml` or `-Bundle full` instead of `-Bundle none` if you want to embed local `models/` runtimes and weights into the portable Release archive.
 
+For automated GitHub Actions CI checks and tag-triggered Releases (`v*` tags built with `RANGA_UPDATE_REPO` and `SHA256SUMS.txt`), use `scripts/release.ps1` and see [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Acknowledgments and license
 
 This project uses the following open-source frameworks and pre-trained models:

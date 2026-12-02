@@ -152,6 +152,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Bundl
 
 如需在便携包中一并打入本地已下载的 `models/` 文件，可将 `-Bundle none` 替换为 `-Bundle dml`（不含 CUDA）或 `-Bundle full`。
 
+关于配套的 GitHub Actions 持续集成、标签自动发版流程（`v*` 标签自动注入 `RANGA_UPDATE_REPO` 并产出 `Setup.exe`、便携 `.zip` 与 `SHA256SUMS.txt`）及 `scripts/release.ps1` 用法，请参阅 [docs/RELEASING.md](docs/RELEASING.md)。
+
 ## 致谢与开源协议
 
 本项目基于以下开源框架与公开模型构建：
