@@ -67,6 +67,29 @@ pub enum EngineKind {
     RemoteOpenAi,
 }
 
+/// Which category the independent settings screen displays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsCategory {
+    #[default]
+    Engine,
+    Thresholds,
+    General,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 3] = [Self::Engine, Self::Thresholds, Self::General];
+
+    /// Human-readable Chinese label for the settings navigation.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Engine => "翻译引擎",
+            Self::Thresholds => "阈值参数",
+            Self::General => "常规",
+        }
+    }
+}
+
 /// Editable fields for the currently selected page's bubbles.
 #[derive(Clone, Default)]
 pub struct BubbleEditEntry {
@@ -210,7 +233,9 @@ pub struct WorkbenchState {
     // OpenCode Rune shell pane states.
     pub sidebar_pane: PaneState,
     pub inspector_pane: PaneState,
-    pub settings_expanded: bool,
+    pub settings_open: bool,
+    pub settings_category: SettingsCategory,
+    pub settings_engine_menu_open: bool,
     pub auto_clean_intermediates: bool,
     pub demo_mode: bool,
     pub exiting: Arc<AtomicBool>,
@@ -296,7 +321,9 @@ impl WorkbenchState {
             scratch_edit: TextEdit::default(),
             sidebar_pane: PaneState::new(268.0).range(210.0, 380.0),
             inspector_pane: PaneState::new(340.0).range(280.0, 480.0),
-            settings_expanded: true,
+            settings_open: false,
+            settings_category: SettingsCategory::default(),
+            settings_engine_menu_open: false,
             auto_clean_intermediates: auto_clean,
             demo_mode: false,
             exiting: Arc::new(AtomicBool::new(false)),

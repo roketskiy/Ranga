@@ -11,12 +11,14 @@ use rune::Cx;
 use rune::El;
 use rune::FileDialogOptions;
 use rune::Icon;
+use rune::Key;
 use rune::KeyEvent;
 use rune::Pixels;
 use rune::ScrollSpec;
 use rune::Spring;
 use rune::SurfaceFit;
 use rune::TextEdit;
+use rune::TextStyle;
 use rune::Tx;
 use rune::col;
 use rune::el;
@@ -39,7 +41,6 @@ use rune_kit::Placement;
 use rune_kit::Progress;
 use rune_kit::ProgressCircle;
 use rune_kit::Select;
-use rune_kit::SegmentedControl;
 use rune_kit::Spinner;
 use rune_kit::Switch;
 use rune_kit::TextInput;
@@ -56,6 +57,7 @@ use rune_theme_opencode::icons as oc;
 
 use crate::state::EngineKind;
 use crate::state::PreviewMode;
+use crate::state::SettingsCategory;
 use crate::state::SingleStage;
 use crate::state::WorkbenchState;
 
@@ -74,6 +76,11 @@ static RESTORE: Icon = Icon {
 
 /// Global keyboard shortcuts matching the OpenCode desktop shell.
 pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && s.settings_open {
+        s.settings_open = false;
+        s.settings_engine_menu_open = false;
+        return true;
+    }
     if shell::is_sidebar_toggle(ev) {
         s.sidebar_pane.toggle();
         return true;
@@ -91,6 +98,18 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
     kit.c.bg_deep = kit.c.bg_base;
     let k = &kit;
     let c = &k.c;
+
+    if state.settings_open {
+        let mut menus = Vec::new();
+        let settings = build_settings_screen(state, k, &mut menus);
+        return el()
+            .key("settings-root")
+            .w_full()
+            .h_full()
+            .fill(c.bg_deep)
+            .child(col().w_full().h_full().child(build_titlebar(k, cx.is_maximized())).child(settings))
+            .children(menus);
+    }
 
     let sidebar = build_sidebar(state, k);
     let mut menus = Vec::new();
@@ -167,7 +186,7 @@ fn build_titlebar(k: &Kit, maximized: bool) -> El {
     static LOGO_PIXELS: OnceLock<Pixels> = OnceLock::new();
     let logo = LOGO_PIXELS.get_or_init(|| {
         let image = image::load_from_memory(crate::LOGO)
-            .expect("embedded Ranga logo must be a valid image")
+            .unwrap_or_else(|err| panic!("embedded Ranga logo must be a valid image: {err}"))
             .into_rgba8();
         let image = image::imageops::resize(&image, 24, 24, image::imageops::FilterType::Lanczos3);
         let pixels = Pixels::new();
@@ -586,19 +605,59 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         sb = sb.section(section);
     }
 
-    sb = sb.footer(build_engine_footer(state, k));
+    sb = sb.footer(build_settings_entry(k));
     sb.build(k)
 }
 
-fn build_engine_footer(state: &WorkbenchState, k: &Kit) -> El {
+fn build_settings_entry(k: &Kit) -> El {
     let c = &k.c;
-    let chevron = if state.settings_expanded { &oc::CHEVRON_DOWN } else { &oc::CHEVRON_RIGHT };
-    let header = row()
-        .key("settings-drawer-toggle")
-        .role("button")
-        .label("展开或收起模型与调试参数")
-        .focusable(true)
+    col()
+        .key("settings-entry")
         .w_full()
+        .gap(8.0)
+        .pt(6.0)
+        .child(Divider::horizontal().build(k))
+        .child(
+            row()
+                .key("settings-open")
+                .role("button")
+                .label("打开引擎与阈值设置")
+                .focusable(true)
+                .w_full()
+                .h(30.0)
+                .px(6.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .gap(6.0)
+                .hover_fill(c.hover)
+                .on_press(|s: &mut WorkbenchState| {
+                    s.settings_open = true;
+                })
+                .child(icon(&oc::SLIDERS, 14.0).color(c.icon_muted).a11y_hidden())
+                .child(text("引擎与阈值").font(k.ty.ui_medium).color(c.text_base))
+                .child(spacer())
+                .child(icon(&oc::CHEVRON_RIGHT, 13.0).color(c.icon_faint).a11y_hidden()),
+        )
+}
+
+/// Independent settings screen: category navigation on the left, setting rows on the right.
+fn build_settings_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
+    row()
+        .key("settings-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(build_settings_nav(state, k))
+        .child(build_settings_content(state, k, menus))
+}
+
+fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
+    let c = &k.c;
+    let back = row()
+        .key("settings-back")
+        .role("button")
+        .label("返回应用")
+        .focusable(true)
         .h(30.0)
         .px(6.0)
         .radius(k.radius.sm)
@@ -606,185 +665,271 @@ fn build_engine_footer(state: &WorkbenchState, k: &Kit) -> El {
         .gap(6.0)
         .hover_fill(c.hover)
         .on_press(|s: &mut WorkbenchState| {
-            s.settings_expanded = !s.settings_expanded;
+            s.settings_open = false;
+            s.settings_engine_menu_open = false;
         })
-        .child(icon(&oc::SLIDERS, 14.0).color(c.icon_muted).a11y_hidden())
-        .child(text("引擎与阈值").font(k.ty.ui_medium).color(c.text_base))
-        .child(spacer())
-        .child(icon(chevron, 13.0).color(c.icon_faint).a11y_hidden());
+        .child(icon(&oc::ARROW_LEFT, 14.0).color(c.icon_muted).a11y_hidden())
+        .child(text("返回应用").font(k.ty.ui_medium).color(c.text_base));
 
-    let mut box_col = col()
-        .key("engine-footer")
-        .w_full()
-        .gap(8.0)
-        .pt(6.0)
-        .child(Divider::horizontal().build(k))
-        .child(header);
+    let mut nav = col()
+        .key("settings-nav")
+        .w(232.0)
+        .shrink()
+        .h_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(2.0)
+        .child(back)
+        .child(el().h(14.0));
 
-    if !state.settings_expanded {
-        return box_col;
-    }
-
-    let engine_idx = usize::from(state.engine_kind == EngineKind::RemoteOpenAi);
-    let engine_seg = SegmentedControl::new(&["本地 Hy-MT3", "远程 OpenAI"], Some(engine_idx))
-        .label("翻译引擎")
-        .width(None)
-        .on_pick(|s: &mut WorkbenchState, idx, _| {
-            s.engine_kind = if idx == 0 { EngineKind::LocalHyMt3 } else { EngineKind::RemoteOpenAi };
-            s.apply_engine_settings();
-        })
-        .build(k)
-        .key("engine-selector");
-
-    box_col = box_col.child(engine_seg);
-
-    if state.engine_kind == EngineKind::LocalHyMt3 {
-        box_col = box_col.child(compact_input(
-            "GGUF 模型路径",
-            "local-model-input",
-            &state.local_model_path,
-            false,
-            |s| &mut s.local_model_path,
-            k,
-        ));
-    } else {
-        box_col = box_col
-            .child(compact_input(
-                "Base URL",
-                "remote-url-input",
-                &state.remote_base_url,
-                false,
-                |s| &mut s.remote_base_url,
-                k,
-            ))
-            .child(compact_input(
-                "API Key",
-                "remote-key-input",
-                &state.remote_api_key,
-                true,
-                |s| &mut s.remote_api_key,
-                k,
-            ))
-            .child(compact_input(
-                "模型",
-                "remote-model-input",
-                &state.remote_model,
-                false,
-                |s| &mut s.remote_model,
-                k,
-            ));
-    }
-
-    box_col = box_col
-        .child(compact_input(
-            "代理地址",
-            "proxy-input",
-            &state.proxy_url,
-            false,
-            |s| &mut s.proxy_url,
-            k,
-        ))
-        .child(
+    for category in SettingsCategory::ALL {
+        let active = state.settings_category == category;
+        let glyph = match category {
+            SettingsCategory::Engine => &oc::SERVER,
+            SettingsCategory::Thresholds => &oc::SLIDERS,
+            SettingsCategory::General => &oc::SETTINGS_GEAR,
+        };
+        nav = nav.child(
             row()
-                .key("tuning-row")
+                .key(format!("settings-nav-{category:?}"))
+                .role("button")
+                .label(category.label())
+                .focusable(true)
                 .w_full()
-                .gap(6.0)
-                .child(tiny_metric_input(
-                    "气泡阈值",
-                    "bubble-thresh-input",
-                    &state.bubble_thresh_input,
-                    |s| &mut s.bubble_thresh_input,
-                    k,
-                ))
-                .child(tiny_metric_input(
-                    "文字阈值",
-                    "text-thresh-input",
-                    &state.text_thresh_input,
-                    |s| &mut s.text_thresh_input,
-                    k,
-                ))
-                .child(tiny_metric_input(
-                    "字号倍率",
-                    "font-scale-input",
-                    &state.font_scale_input,
-                    |s| &mut s.font_scale_input,
-                    k,
-                )),
-        )
-        .child(
-            row()
-                .key("auto-clean-row")
-                .w_full()
-                .pt(2.0)
-                .justify_between()
+                .h(30.0)
+                .px(8.0)
+                .radius(k.radius.sm)
                 .center_y()
                 .gap(8.0)
-                .child(
-                    text("自动清理中间产物")
-                        .font(k.ty.small)
-                        .color(c.text_muted),
-                )
-                .child(
-                    Switch::new(state.auto_clean_intermediates)
-                        .web()
-                        .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
-                        .build(k)
-                        .label("自动清理中间产物")
-                        .help("关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志")
-                        .key("auto-clean-switch"),
-                ),
+                .fill(if active { c.pressed } else { Color::TRANSPARENT })
+                .hover_fill(c.hover)
+                .on_press(move |s: &mut WorkbenchState| {
+                    s.settings_category = category;
+                    s.settings_engine_menu_open = false;
+                })
+                .child(icon(glyph, 14.0).color(if active { c.icon_base } else { c.icon_muted }).a11y_hidden())
+                .child(text(category.label()).font(k.ty.ui_medium).color(c.text_base)),
         );
-
-    box_col
-}
-
-fn compact_input(
-    caption: &str,
-    key: &str,
-    edit: &TextEdit,
-    secure: bool,
-    access: fn(&mut WorkbenchState) -> &mut TextEdit,
-    k: &Kit,
-) -> El {
-    let mut ti = TextInput::new(edit)
-        .label(caption)
-        .width(None)
-        .height(28.0)
-        .text_style(k.ty.small)
-        .on_edit(access);
-    if secure {
-        ti = ti.secure();
     }
-    col()
-        .key(format!("{key}-wrap"))
-        .w_full()
-        .gap(3.0)
-        .child(text(caption).font(k.ty.caption()).color(k.c.text_faint))
-        .child(ti.build(k).key(key))
+    nav
 }
 
-fn tiny_metric_input(
-    caption: &str,
-    key: &str,
-    edit: &TextEdit,
-    access: fn(&mut WorkbenchState) -> &mut TextEdit,
-    k: &Kit,
-) -> El {
-    let ti = TextInput::new(edit)
-        .label(caption)
-        .width(None)
-        .height(26.0)
-        .text_style(k.ty.mono)
-        .on_edit(access)
-        .build(k)
-        .key(key);
+fn build_settings_content(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let title_style = TextStyle { size: 16.0, ..k.ty.ui_medium };
+    let header = col()
+        .key("settings-header")
+        .w_full()
+        .gap(4.0)
+        .child(text("设置").font(title_style).color(c.text_base))
+        .child(text("自定义翻译引擎、检测阈值与默认行为").font(k.ty.small).color(c.text_muted));
+
+    let rows = match state.settings_category {
+        SettingsCategory::Engine => build_engine_rows(state, k, menus),
+        SettingsCategory::Thresholds => build_threshold_rows(state, k),
+        SettingsCategory::General => build_general_rows(state, k),
+    };
+
+    let body = col()
+        .key("settings-content-inner")
+        .w_full()
+        .max_w(860.0)
+        .gap(16.0)
+        .px(32.0)
+        .py(24.0)
+        .child(header)
+        .child(text(state.settings_category.label()).font(k.ty.small_medium).color(c.text_base))
+        .child(settings_card(k, state.settings_category, rows));
+
     col()
-        .key(format!("{key}-wrap"))
+        .key("settings-content")
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
-        .child(text(caption).font(k.ty.caption()).color(k.c.text_faint))
-        .child(ti)
+        .h_full()
+        .child(body.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).w_full())
+}
+
+fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Vec<El> {
+    let engine_labels = ["本地 Hy-MT3", "远程 OpenAI"];
+    let engine_idx = usize::from(state.engine_kind == EngineKind::RemoteOpenAi);
+    let engine_select = Select::new("settings-engine", &engine_labels)
+        .label("翻译引擎")
+        .width(150.0)
+        .menu_width(170.0)
+        .placement(Placement::BottomStart)
+        .current(Some(engine_labels[engine_idx]))
+        .open(state.settings_engine_menu_open)
+        .on_toggle(|s: &mut WorkbenchState| {
+            s.settings_engine_menu_open = !s.settings_engine_menu_open;
+        })
+        .on_close(|s: &mut WorkbenchState| {
+            s.settings_engine_menu_open = false;
+        })
+        .on_choose(|s: &mut WorkbenchState, label, _| {
+            s.settings_engine_menu_open = false;
+            s.engine_kind = if label == "远程 OpenAI" { EngineKind::RemoteOpenAi } else { EngineKind::LocalHyMt3 };
+            s.apply_engine_settings();
+        })
+        .build(k, menus);
+
+    let mut rows = vec![settings_row(
+        k,
+        "翻译引擎",
+        "本地 Hy-MT3 离线推理，或远程 OpenAI 兼容接口",
+        engine_select,
+    )];
+
+    if state.engine_kind == EngineKind::LocalHyMt3 {
+        rows.push(settings_row(
+            k,
+            "GGUF 模型路径",
+            "本地 llama-server 加载的翻译模型权重文件",
+            settings_input(&state.local_model_path, "GGUF 模型路径", |s| &mut s.local_model_path)
+                .build(k)
+                .key("settings-local-model"),
+        ));
+    } else {
+        rows.push(settings_row(
+            k,
+            "Base URL",
+            "远程 OpenAI 兼容接口地址",
+            settings_input(&state.remote_base_url, "Base URL", |s| &mut s.remote_base_url)
+                .build(k)
+                .key("settings-remote-url"),
+        ));
+        rows.push(settings_row(
+            k,
+            "API Key",
+            "远程接口的访问密钥",
+            settings_input(&state.remote_api_key, "API Key", |s| &mut s.remote_api_key)
+                .secure()
+                .build(k)
+                .key("settings-remote-key"),
+        ));
+        rows.push(settings_row(
+            k,
+            "模型",
+            "远程接口使用的模型名称",
+            settings_input(&state.remote_model, "模型", |s| &mut s.remote_model)
+                .build(k)
+                .key("settings-remote-model"),
+        ));
+    }
+
+    rows.push(settings_row(
+        k,
+        "代理地址",
+        "模型下载与远程请求使用的 HTTP 代理，留空表示直连",
+        settings_input(&state.proxy_url, "代理地址", |s| &mut s.proxy_url)
+            .width(Some(260.0))
+            .build(k)
+            .key("settings-proxy"),
+    ));
+    rows
+}
+
+fn build_threshold_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
+    vec![
+        settings_row(
+            k,
+            "气泡阈值",
+            "气泡检测置信度下限，范围 0.10 – 0.95",
+            settings_input(&state.bubble_thresh_input, "气泡阈值", |s| &mut s.bubble_thresh_input)
+                .width(Some(120.0))
+                .text_style(k.ty.mono)
+                .build(k)
+                .key("settings-bubble-thresh"),
+        ),
+        settings_row(
+            k,
+            "文字阈值",
+            "文字行检测置信度下限，范围 0.05 – 0.90",
+            settings_input(&state.text_thresh_input, "文字阈值", |s| &mut s.text_thresh_input)
+                .width(Some(120.0))
+                .text_style(k.ty.mono)
+                .build(k)
+                .key("settings-text-thresh"),
+        ),
+        settings_row(
+            k,
+            "字号倍率",
+            "嵌字渲染的默认字号缩放，范围 0.40 – 2.50",
+            settings_input(&state.font_scale_input, "字号倍率", |s| &mut s.font_scale_input)
+                .width(Some(120.0))
+                .text_style(k.ty.mono)
+                .build(k)
+                .key("settings-font-scale"),
+        ),
+    ]
+}
+
+fn build_general_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
+    vec![settings_row(
+        k,
+        "自动清理中间产物",
+        "关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志",
+        Switch::new(state.auto_clean_intermediates)
+            .web()
+            .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
+            .build(k)
+            .label("自动清理中间产物")
+            .key("settings-auto-clean"),
+    )]
+}
+
+/// One settings row: title and description on the left, control on the right.
+fn settings_row(k: &Kit, title: &str, description: &str, control: El) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .px(20.0)
+        .py(14.0)
+        .gap(16.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(title).font(k.ty.ui_medium).color(c.text_base))
+                .child(text(description).font(k.ty.small).color(c.text_muted).wrap()),
+        )
+        .child(control)
+}
+
+/// Rounded card holding setting rows separated by dividers.
+fn settings_card(k: &Kit, category: SettingsCategory, rows: Vec<El>) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .key(format!("settings-card-{category:?}"))
+        .w_full()
+        .radius(k.radius.md)
+        .border(1.0, c.border_muted)
+        .fill(c.bg_base);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(Divider::horizontal().build(k));
+        }
+        card = card.child(r);
+    }
+    card
+}
+
+fn settings_input(
+    edit: &TextEdit,
+    label: &str,
+    access: fn(&mut WorkbenchState) -> &mut TextEdit,
+) -> TextInput {
+    TextInput::new(edit)
+        .label(label)
+        .width(Some(320.0))
+        .height(28.0)
+        .on_edit(access)
+        .on_change(|s: &mut WorkbenchState, tx| {
+            s.apply_engine_settings();
+            tx.instant();
+        })
 }
 
 fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {

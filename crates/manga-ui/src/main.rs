@@ -21,7 +21,7 @@ fn main() {
     }
     let spec = AppSpec::<WorkbenchState> {
         min_size: Some((1120.0, 400.0)),
-        scenes: &[("demo", |s| s.load_demo_scene())],
+        scenes: &[("demo", |s| s.load_demo_scene()), ("settings", |s| s.settings_open = true)],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         on_key: Some(views::on_key),
