@@ -1,0 +1,15 @@
+[package]
+name = "manga-setup"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { workspace = true }
+manga-install = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+rune-theme-opencode = { workspace = true }

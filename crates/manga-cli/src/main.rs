@@ -24,6 +24,8 @@ fn main() -> anyhow::Result<()> {
         Some("stage-inpaint") => cmd_stage_inpaint(&args[2..]),
         Some("stage-translate") => cmd_stage_translate(&args[2..]),
         Some("stage-typeset") => cmd_stage_typeset(&args[2..]),
+        Some("deps-check") => cmd_deps_check(&args[2..]),
+        Some("deps-install") => cmd_deps_install(&args[2..]),
         _ => {
             print_usage();
             Ok(())
@@ -41,6 +43,8 @@ fn print_usage() {
     println!("  stage-inpaint <page.json|image> <out_dir> [--no-lama] [--pad 6]");
     println!("  stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]");
     println!("  stage-typeset <page.json> <out_dir> [--scale 1.0] [--font PATH]");
+    println!("  deps-check [--models-dir DIR] [--flavor cuda|dml] [--no-translation]");
+    println!("  deps-install [--models-dir DIR] [--flavor cuda|dml] [--no-translation] [--hf-mirror] [--proxy URL]");
 }
 
 fn cmd_archive_roundtrip(args: &[String]) -> anyhow::Result<()> {
@@ -357,4 +361,106 @@ fn print_page_summary(pages: &[PageDocument]) {
             );
         }
     }
+}
+
+fn parse_deps_opts(args: &[String]) -> (PathBuf, Option<manga_vision::deps::RuntimeFlavor>, bool) {
+    let models_dir = flag_str(args, "--models-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(manga_core::resolve_default_models_dir);
+    let flavor = flag_str(args, "--flavor").and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "cuda" => Some(manga_vision::deps::RuntimeFlavor::Cuda),
+        "dml" | "directml" | "vulkan" => Some(manga_vision::deps::RuntimeFlavor::DirectMlVulkan),
+        _ => None,
+    });
+    let include_translation = !has_flag(args, "--no-translation");
+    (models_dir, flavor, include_translation)
+}
+
+fn cmd_deps_check(args: &[String]) -> anyhow::Result<()> {
+    let (models_dir, flavor_override, include_translation) = parse_deps_opts(args);
+    let report = manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
+    println!(
+        "models_dir={} recommended={:?} required_ready={} nvidia_cuda={} vulkan={} vc_redist={}",
+        report.models_dir.display(),
+        report.recommended_flavor,
+        report.required_ready(),
+        report.gpu.has_nvidia_cuda_driver,
+        report.gpu.has_vulkan_driver,
+        report.gpu.has_vc_redist
+    );
+    for item in &report.items {
+        println!(
+            "  [{:?}] {} ({}) -> {} ({}/{})",
+            item.id,
+            item.name,
+            item.target_rel_path,
+            item.status.label_zh(),
+            item.downloaded_bytes,
+            item.total_bytes
+        );
+    }
+    Ok(())
+}
+
+fn cmd_deps_install(args: &[String]) -> anyhow::Result<()> {
+    let (models_dir, flavor_override, include_translation) = parse_deps_opts(args);
+    let initial = manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
+    let flavor = flavor_override.unwrap_or(initial.recommended_flavor);
+    let hf_policy = if has_flag(args, "--hf-mirror") {
+        manga_vision::deps::HfSourcePolicy::PreferMirror
+    } else {
+        manga_vision::deps::HfSourcePolicy::OfficialWithMirrorFallback
+    };
+    let proxy = match flag_str(args, "--proxy") {
+        Some(p) if p.trim().is_empty() => None,
+        Some(p) => Some(p),
+        None => PipelineConfig::default().proxy_url,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut last_status: std::collections::HashMap<manga_vision::deps::DependencyId, String> =
+        std::collections::HashMap::new();
+
+    manga_vision::deps::download_dependencies(
+        &models_dir,
+        flavor,
+        include_translation,
+        hf_policy,
+        proxy.as_deref(),
+        &cancel,
+        |ev| {
+            let tag = format!(
+                "{:?}:{}:{}",
+                ev.id,
+                ev.status.label_zh(),
+                ev.active_source.as_deref().unwrap_or("")
+            );
+            let changed = last_status.get(&ev.id).is_none_or(|prev| prev != &tag)
+                || matches!(
+                    ev.status,
+                    manga_vision::deps::DepItemStatus::Done
+                        | manga_vision::deps::DepItemStatus::Extracting
+                        | manga_vision::deps::DepItemStatus::Failed(_)
+                );
+            if changed {
+                last_status.insert(ev.id, tag);
+                println!(
+                    "[{:?}] {} ({}/{}) source={}",
+                    ev.id,
+                    ev.status.label_zh(),
+                    ev.downloaded_bytes,
+                    ev.total_bytes,
+                    ev.active_source.as_deref().unwrap_or("-")
+                );
+            }
+        },
+    )?;
+
+    let final_report =
+        manga_vision::deps::inspect_dependencies(&models_dir, Some(flavor), include_translation);
+    println!(
+        "DONE required_ready={} all_selected_ready={}",
+        final_report.required_ready(),
+        final_report.all_selected_ready()
+    );
+    Ok(())
 }

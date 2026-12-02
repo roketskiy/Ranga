@@ -16,6 +16,14 @@ use manga_core::PipelineConfig;
 use manga_core::ProjectState;
 use manga_core::TextOrientation;
 use manga_core::TranslationBackend;
+use manga_install::InstallReceipt;
+use manga_install::StagedUpdate;
+use manga_install::UpdateRelease;
+use manga_vision::deps::DepItemStatus;
+use manga_vision::deps::DepProgressEvent;
+use manga_vision::deps::DependencyReport;
+use manga_vision::deps::HfSourcePolicy;
+use manga_vision::deps::RuntimeFlavor;
 use rune::AppHandle;
 use rune::Pixels;
 use rune::TextEdit;
@@ -65,6 +73,22 @@ pub enum EngineKind {
     #[default]
     LocalHyMt3,
     RemoteOpenAi,
+}
+
+/// In-app startup update state machine (`Portable` skips self-replacement).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum AppUpdateState {
+    #[default]
+    Portable,
+    Idle,
+    Available(UpdateRelease),
+    Downloading {
+        version: String,
+        progress: f32,
+        detail: String,
+    },
+    Staged(StagedUpdate),
+    Failed(String),
 }
 
 /// Which category the independent settings screen displays.
@@ -130,6 +154,15 @@ impl SingleStage {
             Self::Typeset => "6. 嵌字渲染",
         }
     }
+}
+
+/// Per-page wall time of each pipeline stage, recorded from progress events.
+#[derive(Clone, Debug)]
+pub struct PageTiming {
+    pub page_index: usize,
+    pub name: String,
+    /// Indexed in `SingleStage::ALL` order; `None` until that stage completes.
+    pub stages: [Option<Duration>; 6],
 }
 
 /// Tracks end-to-end automated pipeline execution duration.
@@ -236,9 +269,28 @@ pub struct WorkbenchState {
     pub settings_open: bool,
     pub settings_category: SettingsCategory,
     pub settings_engine_menu_open: bool,
+    pub timing_panel_open: bool,
+    pub page_timings: Vec<PageTiming>,
     pub auto_clean_intermediates: bool,
     pub demo_mode: bool,
     pub exiting: Arc<AtomicBool>,
+
+    // Dependency self-check and centered welcome/download screen state.
+    pub setup_open: bool,
+    pub setup_flavor: RuntimeFlavor,
+    pub setup_hf_policy: HfSourcePolicy,
+    pub setup_include_translation: bool,
+    pub setup_flavor_menu_open: bool,
+    pub setup_hf_menu_open: bool,
+    pub setup_downloading: bool,
+    pub setup_cancel: Arc<AtomicBool>,
+    pub setup_report: DependencyReport,
+    pub setup_status: String,
+    pub setup_error: Option<String>,
+
+    // Startup-only atomic self-update state (never polled during runtime).
+    pub install_receipt: Option<InstallReceipt>,
+    pub app_update: AppUpdateState,
 }
 
 impl Default for WorkbenchState {
@@ -269,13 +321,49 @@ impl WorkbenchState {
             TranslationBackend::LocalHyMt3 { model_path, .. } => model_path.display().to_string(),
             TranslationBackend::RemoteOpenAi { .. } => "models/Hy-MT3-1.8B-Q8_0.gguf".to_string(),
         };
+        let setup_report = manga_vision::deps::inspect_dependencies(&config.models_dir, None, true);
+        let setup_flavor = setup_report.recommended_flavor;
+        let setup_open = manga_vision::deps::needs_initial_setup(&config.models_dir);
+        let setup_status = if setup_open {
+            "检测到运行所需的部分依赖缺失，请一键下载到程序同级 models 目录".to_string()
+        } else {
+            "所有核心运行依赖已就绪".to_string()
+        };
         if handle.is_some() {
             crate::log::append_log(
                 &config.work_dir,
                 "INFO",
                 "APP_START",
-                &format!("workbench initialized (auto_clean_intermediates={auto_clean})"),
+                &format!(
+                    "workbench initialized (auto_clean_intermediates={auto_clean}, setup_open={setup_open})"
+                ),
             );
+        }
+
+        let install_receipt =
+            manga_install::current_exe_dir().and_then(|dir| manga_install::read_receipt(&dir));
+        let app_update = if install_receipt.is_some() {
+            AppUpdateState::Idle
+        } else {
+            AppUpdateState::Portable
+        };
+
+        if let (Some(h), Some(receipt)) = (&handle, &install_receipt)
+            && manga_install::configured_update_feed().is_some()
+        {
+            let h_upd = h.clone();
+            let current_ver = receipt.version.clone();
+            let proxy = config.proxy_url.clone();
+            std::thread::spawn(move || {
+                if let Ok(Some(release)) =
+                    manga_install::check_once_for_update(&current_ver, proxy.as_deref())
+                {
+                    h_upd.update(move |state, tx| {
+                        state.app_update = AppUpdateState::Available(release);
+                        tx.instant();
+                    });
+                }
+            });
         }
 
         Self {
@@ -324,16 +412,31 @@ impl WorkbenchState {
             settings_open: false,
             settings_category: SettingsCategory::default(),
             settings_engine_menu_open: false,
+            timing_panel_open: false,
+            page_timings: Vec::new(),
             auto_clean_intermediates: auto_clean,
             demo_mode: false,
             exiting: Arc::new(AtomicBool::new(false)),
+            setup_open,
+            setup_flavor,
+            setup_hf_policy: HfSourcePolicy::OfficialWithMirrorFallback,
+            setup_include_translation: true,
+            setup_flavor_menu_open: false,
+            setup_hf_menu_open: false,
+            setup_downloading: false,
+            setup_cancel: Arc::new(AtomicBool::new(false)),
+            setup_report,
+            setup_status,
+            setup_error: None,
+            install_receipt,
+            app_update,
         }
     }
 
     /// Returns whether any pipeline, translation, import, or export task is currently active.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.running || self.retranslating || self.importing || self.exporting
+        self.running || self.retranslating || self.importing || self.exporting || self.setup_downloading
     }
 
     /// Returns the normalized progress fraction (`0.0..=1.0`) for an active import or export.
@@ -372,6 +475,7 @@ impl WorkbenchState {
     /// Populates a realistic showcase state (used for `--snap` headless UI verification).
     pub fn load_demo_scene(&mut self) {
         self.demo_mode = true;
+        self.setup_open = false;
         let root = manga_core::resolve_project_root();
         let work_dir = root.join("artifacts").join("e2e-work");
         let project_json = work_dir.join("project.json");
@@ -755,6 +859,7 @@ impl WorkbenchState {
             return;
         }
         self.cancel_flag.store(true, Ordering::Relaxed);
+        self.setup_cancel.store(true, Ordering::Relaxed);
         if self.auto_clean_intermediates && !self.demo_mode {
             let report = crate::log::clean_work_intermediates(
                 &self.project.config.work_dir,
@@ -860,6 +965,7 @@ impl WorkbenchState {
         };
 
         self.pipeline_timer.start();
+        self.page_timings.clear();
         let ticker_stop = Arc::new(AtomicBool::new(false));
         let ticker_stop_thread = ticker_stop.clone();
         let ticker_exit = self.exiting.clone();
@@ -887,7 +993,7 @@ impl WorkbenchState {
             .checked_sub(std::time::Duration::from_secs(1))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_orig_page: Option<usize> = None;
-        let mut pending_pages: Vec<(usize, PageDocument)> = Vec::new();
+        let mut pending_pages: Vec<(usize, PageDocument, PageStage, Duration)> = Vec::new();
         manga_pipeline::spawn_pipeline(
             project_clone,
             cancel,
@@ -902,13 +1008,13 @@ impl WorkbenchState {
                     || last_ui_push.elapsed() >= std::time::Duration::from_millis(150);
 
                 if !due_ui_refresh {
-                    pending_pages.push((page_idx, snapshot));
+                    pending_pages.push((page_idx, snapshot, stage.clone(), ev.stage_elapsed));
                     return;
                 }
 
                 last_ui_push = std::time::Instant::now();
                 let mut batch = std::mem::take(&mut pending_pages);
-                batch.push((page_idx, snapshot.clone()));
+                batch.push((page_idx, snapshot.clone(), stage.clone(), ev.stage_elapsed));
 
                 let switched_page = last_orig_page != Some(page_idx);
                 let orig_rgba = if switched_page {
@@ -927,7 +1033,8 @@ impl WorkbenchState {
 
                 let h = progress_handle.clone();
                 h.update(move |state, tx| {
-                    for (idx, doc) in batch {
+                    for (idx, doc, stage_done, elapsed) in batch {
+                        state.record_stage_timing(idx, &doc.name, stage_done, elapsed);
                         if let Some(slot) = state.project.pages.get_mut(idx) {
                             *slot = doc;
                         }
@@ -1079,6 +1186,7 @@ impl WorkbenchState {
     pub fn stop_pipeline(&mut self) {
         if self.running {
             self.cancel_flag.store(true, Ordering::Relaxed);
+        self.setup_cancel.store(true, Ordering::Relaxed);
             self.status_line = "正在停止流水线，当前步骤完成后立即中止…".to_string();
         }
     }
@@ -1457,6 +1565,337 @@ impl WorkbenchState {
                 temperature: 0.7,
             },
         };
+    }
+
+    /// Records one completed stage duration for a page from a pipeline progress event.
+    pub fn record_stage_timing(
+        &mut self,
+        page_index: usize,
+        name: &str,
+        stage: PageStage,
+        elapsed: Duration,
+    ) {
+        let slot = match stage {
+            PageStage::BubblesDetected => 0,
+            PageStage::TextLocated => 1,
+            PageStage::OcrDone => 2,
+            PageStage::Inpainted => 3,
+            PageStage::Translated => 4,
+            PageStage::TypesetDone => 5,
+            _ => return,
+        };
+        if let Some(entry) = self.page_timings.iter_mut().find(|t| t.page_index == page_index) {
+            entry.name = name.to_string();
+            entry.stages[slot] = Some(elapsed);
+        } else {
+            let mut stages = [None; 6];
+            stages[slot] = Some(elapsed);
+            self.page_timings.push(PageTiming {
+                page_index,
+                name: name.to_string(),
+                stages,
+            });
+        }
+    }
+
+    /// Seeds representative stage timings for headless UI verification of the timing panel.
+    pub fn load_timing_scene(&mut self) {
+        self.demo_mode = true;
+        self.setup_open = false;
+        self.page_timings = (0..3)
+            .map(|i| PageTiming {
+                page_index: i,
+                name: format!("page_{:03}.png", i + 1),
+                stages: [
+                    Some(Duration::from_millis(420 + i as u64 * 60)),
+                    Some(Duration::from_millis(310 + i as u64 * 40)),
+                    Some(Duration::from_millis(1800 + i as u64 * 250)),
+                    Some(Duration::from_millis(650 + i as u64 * 90)),
+                    Some(Duration::from_millis(2400 + i as u64 * 300)),
+                    Some(Duration::from_millis(180 + i as u64 * 20)),
+                ],
+            })
+            .collect();
+        self.pipeline_timer = PipelineTimer::Finished {
+            elapsed: Duration::from_millis(16_900),
+        };
+        self.timing_panel_open = true;
+        self.status_line = "示例耗时分析（快照场景）".to_string();
+    }
+
+    /// Opens the centered welcome/dependency download screen.
+    pub fn open_dependency_setup(&mut self, refresh: bool) {
+        self.setup_open = true;
+        self.settings_open = false;
+        self.settings_engine_menu_open = false;
+        self.setup_flavor_menu_open = false;
+        self.setup_hf_menu_open = false;
+        if refresh {
+            self.refresh_dependency_report();
+        }
+    }
+
+    /// Re-scans `models_dir` and updates `setup_report` without clearing active errors unless resolved.
+    pub fn refresh_dependency_report(&mut self) {
+        self.setup_report = manga_vision::deps::inspect_dependencies(
+            &self.project.config.models_dir,
+            Some(self.setup_flavor),
+            self.setup_include_translation,
+        );
+        if self.setup_report.required_ready() {
+            self.setup_error = None;
+            self.setup_status = if self.setup_report.all_selected_ready() {
+                "所有已选依赖已就绪，可点击“进入工作台”开始翻译".to_string()
+            } else {
+                "核心视觉与框架已就绪，正在等待可选翻译模型或可直接进入工作台".to_string()
+            };
+        } else {
+            self.setup_status = format!(
+                "检测到依赖尚不完整，点击“一键下载缺失依赖”将自动保存到 {}",
+                self.project.config.models_dir.display()
+            );
+        }
+    }
+
+    /// Switches the target acceleration flavor (CUDA 12 vs DirectML + Vulkan) on the setup screen.
+    pub fn set_setup_flavor(&mut self, flavor: RuntimeFlavor) {
+        if self.setup_downloading {
+            return;
+        }
+        self.setup_flavor = flavor;
+        self.refresh_dependency_report();
+    }
+
+    /// Toggles whether the optional local translation model (`Hy-MT3-1.8B`) should be downloaded.
+    pub fn toggle_setup_translation(&mut self) {
+        if self.setup_downloading {
+            return;
+        }
+        self.setup_include_translation = !self.setup_include_translation;
+        self.refresh_dependency_report();
+    }
+
+    /// Downloads and stages an available release beside the install folder for atomic apply.
+    pub fn start_app_update(&mut self) {
+        let release = match &self.app_update {
+            AppUpdateState::Available(rel) => rel.clone(),
+            _ => return,
+        };
+        let Some(receipt) = &self.install_receipt else {
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let install_dir = receipt.install_dir.clone();
+        let proxy_url = self.project.config.proxy_url.clone();
+        let version = release.version.clone();
+        self.app_update = AppUpdateState::Downloading {
+            version: version.clone(),
+            progress: 0.05,
+            detail: format!("准备下载 v{version}…"),
+        };
+
+        std::thread::spawn(move || {
+            let h_prog = handle.clone();
+            let v_prog = version.clone();
+            let res = manga_install::download_and_stage_update(
+                &release,
+                &install_dir,
+                proxy_url.as_deref(),
+                move |progress, detail| {
+                    let msg = detail.to_string();
+                    let ver = v_prog.clone();
+                    h_prog.update(move |state, tx| {
+                        state.app_update = AppUpdateState::Downloading {
+                            version: ver,
+                            progress,
+                            detail: msg,
+                        };
+                        tx.instant();
+                    });
+                },
+            );
+            handle.update(move |state, tx| {
+                state.app_update = match res {
+                    Ok(staged) => AppUpdateState::Staged(staged),
+                    Err(err) => AppUpdateState::Failed(err.to_string()),
+                };
+                tx.instant();
+            });
+        });
+    }
+
+    /// Launches the staged external helper (`--apply-update`) and exits so folders swap atomically.
+    pub fn apply_staged_update_and_restart(&mut self, tx: &mut rune::Tx) {
+        let staged = match &self.app_update {
+            AppUpdateState::Staged(staged) => staged.clone(),
+            _ => return,
+        };
+        let Some(receipt) = &self.install_receipt else {
+            return;
+        };
+        match manga_install::launch_apply_update(&staged, &receipt.install_dir, std::process::id(), true)
+        {
+            Ok(()) => {
+                self.cleanup_on_exit();
+                tx.close_window();
+            }
+            Err(err) => {
+                self.app_update = AppUpdateState::Failed(err.to_string());
+                tx.instant();
+            }
+        }
+    }
+
+    /// Leaves the setup screen to enter the main workbench, switching to remote OpenAI if Hy-MT3 was skipped.
+    pub fn enter_workbench_from_setup(&mut self) {
+        if self.setup_downloading {
+            return;
+        }
+        let local_mt_exists = self
+            .project
+            .config
+            .models_dir
+            .join("Hy-MT3-1.8B-Q8_0.gguf")
+            .is_file();
+        if !self.setup_include_translation && !local_mt_exists {
+            self.engine_kind = EngineKind::RemoteOpenAi;
+            self.apply_engine_settings();
+            self.status_line = "已进入工作台（未下载本地翻译模型，请在“设置 -> 翻译引擎”中确认远程 OpenAI 接口）".to_string();
+        }
+        self.setup_open = false;
+    }
+
+    /// Starts background downloading and unpacking of all missing selected dependencies.
+    pub fn start_dependency_download(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.apply_engine_settings();
+        self.refresh_dependency_report();
+        if self.setup_report.all_selected_ready() {
+            self.setup_status = "所有已选依赖均已就绪，无需下载".to_string();
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+
+        let models_dir = self.project.config.models_dir.clone();
+        let flavor = self.setup_flavor;
+        let include_translation = self.setup_include_translation;
+        let hf_policy = self.setup_hf_policy;
+        let proxy_url = self.project.config.proxy_url.clone();
+        let cancel = Arc::clone(&self.setup_cancel);
+        cancel.store(false, Ordering::Relaxed);
+
+        self.setup_downloading = true;
+        self.setup_error = None;
+        self.setup_status = format!("正在下载缺失依赖到 {}…", models_dir.display());
+
+        std::thread::spawn(move || {
+            let h_prog = handle.clone();
+            let res = manga_vision::deps::download_dependencies(
+                &models_dir,
+                flavor,
+                include_translation,
+                hf_policy,
+                proxy_url.as_deref(),
+                &cancel,
+                move |ev| {
+                    let h = h_prog.clone();
+                    h.update(move |state, tx| {
+                        state.apply_dep_progress(ev);
+                        tx.instant();
+                    });
+                },
+            );
+
+            handle.update(move |state, tx| {
+                state.setup_downloading = false;
+                let fresh = manga_vision::deps::inspect_dependencies(
+                    &models_dir,
+                    Some(flavor),
+                    include_translation,
+                );
+                for item in &mut state.setup_report.items {
+                    if let Some(updated) = fresh.items.iter().find(|f| f.id == item.id)
+                        && (updated.status.is_satisfied()
+                            || !matches!(item.status, DepItemStatus::Failed(_)))
+                    {
+                        *item = updated.clone();
+                    }
+                }
+                match res {
+                    Ok(()) => {
+                        state.setup_error = None;
+                        state.setup_status = "所有已选依赖下载完成，点击“进入工作台”即可开始使用".to_string();
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "INFO",
+                            "DEPS_READY",
+                            &format!("dependencies ready at {}", models_dir.display()),
+                        );
+                    }
+                    Err(manga_vision::VisionError::Cancelled) => {
+                        state.setup_error = None;
+                        state.setup_status = "下载已暂停（已保留断点缓存，下次点击可继续）".to_string();
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "INFO",
+                            "DEPS_CANCELLED",
+                            "dependency download cancelled by user",
+                        );
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        state.setup_error = Some(msg.clone());
+                        state.setup_status = "部分依赖下载失败，可切换镜像/检查代理后重试".to_string();
+                        crate::log::append_log(
+                            &state.project.config.work_dir,
+                            "ERROR",
+                            "DEPS_ERR",
+                            &msg,
+                        );
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Requests cancellation of the active dependency download while keeping `.download.tmp` resume caches.
+    pub fn cancel_dependency_download(&mut self) {
+        if !self.setup_downloading {
+            return;
+        }
+        self.setup_cancel.store(true, Ordering::Relaxed);
+        self.setup_status = "正在取消下载（已保留断点文件）…".to_string();
+    }
+
+    fn apply_dep_progress(&mut self, ev: DepProgressEvent) {
+        if let Some(item) = self.setup_report.items.iter_mut().find(|i| i.id == ev.id) {
+            item.status = ev.status.clone();
+            item.downloaded_bytes = ev.downloaded_bytes;
+            if ev.total_bytes > 0 {
+                item.total_bytes = ev.total_bytes;
+            }
+            item.speed_bps = ev.speed_bps;
+            if ev.active_source.is_some() {
+                item.active_source = ev.active_source.clone();
+            }
+            self.setup_status = match &item.status {
+                DepItemStatus::Downloading => {
+                    let src = item.active_source.as_deref().unwrap_or("下载中");
+                    format!("正在下载 {}（{}）…", item.name, src)
+                }
+                DepItemStatus::Extracting => format!("正在解压 {}…", item.name),
+                DepItemStatus::Done => format!("{} 已就绪", item.name),
+                DepItemStatus::Failed(err) => format!("{} 下载失败：{err}", item.name),
+                _ => self.setup_status.clone(),
+            };
+        }
     }
 
     /// Computes aggregate completed stage progress across all pages.

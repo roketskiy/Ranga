@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use image::DynamicImage;
 use image::RgbaImage;
@@ -51,6 +53,8 @@ pub struct ProgressEvent {
     pub page_snapshot: PageDocument,
     /// Optional RGBA preview pixels ready for direct `rune::Pixels::set` streaming.
     pub preview_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// Wall time spent in the stage that just completed for this page.
+    pub stage_elapsed: Duration,
 }
 
 /// Standalone Stage 1: detects & segments speech bubbles, saves mask directory and overlay PNG.
@@ -305,6 +309,7 @@ where
                 if cancel.load(Ordering::Relaxed) {
                     return Err(PipelineError::Cancelled);
                 }
+                let started = Instant::now();
                 let img = image::open(&page.source_image_path)?;
 
                 let (regions, masks) = manga_vision::detect_and_segment_with_sessions(
@@ -323,6 +328,7 @@ where
                     stage: PageStage::BubblesDetected,
                     page_snapshot: page.clone(),
                     preview_rgba: None,
+                    stage_elapsed: started.elapsed(),
                 });
 
                 disk_tx
@@ -347,6 +353,7 @@ where
                 if cancel.load(Ordering::Relaxed) {
                     return Err(PipelineError::Cancelled);
                 }
+                let started = Instant::now();
                 let img = image::open(&page.source_image_path)?;
                 manga_vision::locate_text_lines_with_session(
                     &mut text_det_session,
@@ -360,7 +367,7 @@ where
                 let overlay2 = manga_vision::render_detection_overlay(&img, &page.bubbles);
                 let overlay_path = stage_dir.join(format!("page_{idx:04}_overlay.png"));
                 page.overlay_image_path = Some(overlay_path.clone());
-                emit_with_preview(idx, total_pages, page, overlay2.clone(), &mut on_progress);
+                emit_with_preview(idx, total_pages, page, overlay2.clone(), started.elapsed(), &mut on_progress);
                 disk_tx
                     .send(DiskWriteJob::RgbaPng {
                         path: overlay_path,
@@ -383,6 +390,7 @@ where
                     return Err(PipelineError::Cancelled);
                 }
                 let chunk_end = (chunk_start + OCR_CHUNK).min(total_pages);
+                let started = Instant::now();
                 let mut chunk_imgs = Vec::with_capacity(chunk_end - chunk_start);
                 for page in &project.pages[chunk_start..chunk_end] {
                     chunk_imgs.push(image::open(&page.source_image_path)?);
@@ -395,6 +403,8 @@ where
                         .collect();
                     manga_vision::recognize_pages_ocr_with_sessions(&mut ocr_sessions, &mut batch)?;
                 }
+                // OCR runs in page chunks; attribute the chunk wall time evenly per page.
+                let per_page_elapsed = started.elapsed() / (chunk_end - chunk_start) as u32;
                 for (offset, page) in project.pages[chunk_start..chunk_end].iter_mut().enumerate() {
                     page.stage = PageStage::OcrDone;
                     on_progress(ProgressEvent {
@@ -403,6 +413,7 @@ where
                         stage: PageStage::OcrDone,
                         page_snapshot: page.clone(),
                         preview_rgba: None,
+                        stage_elapsed: per_page_elapsed,
                     });
                 }
             }
@@ -425,6 +436,7 @@ where
                 if cancel.load(Ordering::Relaxed) {
                     return Err(PipelineError::Cancelled);
                 }
+                let started = Instant::now();
                 let img = image::open(&page.source_image_path)?;
                 let inpainted_rgb = inpaint_session.inpaint_page(
                     &img,
@@ -451,7 +463,7 @@ where
                     inpainted_rgb.save(&inpaint_path)?;
                     inpainted_cache.push(None);
                 }
-                emit_with_preview(idx, total_pages, page, inpaint_rgba, &mut on_progress);
+                emit_with_preview(idx, total_pages, page, inpaint_rgba, started.elapsed(), &mut on_progress);
             }
         }
 
@@ -469,6 +481,7 @@ where
                 return Err(PipelineError::Cancelled);
             }
 
+            let started = Instant::now();
             let summary = manga_translate::translate_page(
                 page,
                 &config.backend,
@@ -491,8 +504,10 @@ where
                 stage: PageStage::Translated,
                 page_snapshot: page.clone(),
                 preview_rgba: None,
+                stage_elapsed: started.elapsed(),
             });
 
+            let typeset_started = Instant::now();
             let base_img = match cached_rgb {
                 Some(rgb) => DynamicImage::ImageRgb8(rgb),
                 None => {
@@ -517,7 +532,7 @@ where
             let rendered_path = stage_dir.join(format!("page_{idx:04}_final.png"));
             page.rendered_image_path = Some(rendered_path.clone());
             page.stage = PageStage::TypesetDone;
-            emit_with_preview(idx, total_pages, page, rendered_rgba.clone(), &mut on_progress);
+            emit_with_preview(idx, total_pages, page, rendered_rgba.clone(), typeset_started.elapsed(), &mut on_progress);
             disk_tx
                 .send(DiskWriteJob::RgbaPng {
                     path: rendered_path,
@@ -623,6 +638,7 @@ fn emit_with_preview<F>(
     total_pages: usize,
     page: &PageDocument,
     rgba: RgbaImage,
+    elapsed: Duration,
     on_progress: &mut F,
 ) where
     F: FnMut(ProgressEvent),
@@ -634,6 +650,7 @@ fn emit_with_preview<F>(
         stage: page.stage.clone(),
         page_snapshot: page.clone(),
         preview_rgba: Some((w, h, rgba.into_raw())),
+        stage_elapsed: elapsed,
     });
 }
 

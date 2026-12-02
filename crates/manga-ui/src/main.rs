@@ -16,12 +16,23 @@ use state::WorkbenchState;
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--apply-update") {
+        let code = manga_install::apply_update_from_cli(&raw_args);
+        std::process::exit(code);
+    }
+
     if let Err(error) = rune::set_app_icon(LOGO) {
         eprintln!("无法设置应用图标: {error}");
     }
     let spec = AppSpec::<WorkbenchState> {
         min_size: Some((1120.0, 400.0)),
-        scenes: &[("demo", |s| s.load_demo_scene()), ("settings", |s| s.settings_open = true)],
+        scenes: &[
+            ("demo", |s| s.load_demo_scene()),
+            ("settings", |s| s.settings_open = true),
+            ("timings", |s| s.load_timing_scene()),
+            ("setup", |s| s.open_dependency_setup(true)),
+        ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         on_key: Some(views::on_key),

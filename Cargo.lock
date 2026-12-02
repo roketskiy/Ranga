@@ -1724,6 +1724,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "manga-install"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+ "windows-registry",
+ "zip",
+]
+
+[[package]]
 name = "manga-pipeline"
 version = "0.1.0"
 dependencies = [
@@ -1733,6 +1745,17 @@ dependencies = [
  "manga-typeset",
  "manga-vision",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "manga-setup"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "manga-install",
+ "rune",
+ "rune-kit",
+ "rune-theme-opencode",
 ]
 
 [[package]]
@@ -1763,6 +1786,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "manga-core",
+ "manga-install",
  "manga-pipeline",
  "manga-translate",
  "manga-typeset",
@@ -1785,6 +1809,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "ureq",
+ "zip",
 ]
 
 [[package]]

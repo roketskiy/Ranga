@@ -29,5 +29,6 @@ pub use model::TextLine;
 pub use model::TextOrientation;
 pub use model::TranslationBackend;
 pub use model::is_non_dialogue_text;
+pub use model::resolve_default_models_dir;
 pub use model::resolve_path_from_root;
 pub use model::resolve_project_root;

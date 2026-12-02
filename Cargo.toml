@@ -6,8 +6,10 @@ members = [
     "crates/manga-translate",
     "crates/manga-typeset",
     "crates/manga-pipeline",
+    "crates/manga-install",
     "crates/manga-cli",
     "crates/manga-ui",
+    "crates/manga-setup",
 ]
 
 [workspace.package]
@@ -21,6 +23,7 @@ manga-vision = { path = "crates/manga-vision" }
 manga-translate = { path = "crates/manga-translate" }
 manga-typeset = { path = "crates/manga-typeset" }
 manga-pipeline = { path = "crates/manga-pipeline" }
+manga-install = { path = "crates/manga-install" }
 
 # Pin anomalyco/rune to verified dev revision 867997266a7330d1677a94900024c82fb67984ec.
 rune = { git = "https://github.com/anomalyco/rune", rev = "867997266a7330d1677a94900024c82fb67984ec", features = ["native-file-dialog", "segmenter-dictionaries", "tooling"] }
@@ -37,6 +40,7 @@ skrifa = "0.44"
 swash = "0.2.10"
 thiserror = "2"
 ureq = { version = "3", features = ["json"] }
+windows-registry = "0.6.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [patch.crates-io]

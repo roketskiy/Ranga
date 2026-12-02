@@ -7,13 +7,29 @@ use serde::Serialize;
 
 /// Resolves the Ranga workspace or portable bundle root directory.
 ///
-/// Checks the current working directory first, then walks up from the running executable so
-/// launching `target/release/manga-ui.exe` from File Explorer finds `models/runtime` and `artifacts/`.
+/// Honors `RANGA_MODELS_DIR` parent if set, then checks CWD and ancestors of the running
+/// executable, and falls back to the executable's own directory so portable `.exe` builds
+/// store `models/` next to the `.exe`.
 #[must_use]
 pub fn resolve_project_root() -> PathBuf {
+    if let Ok(models_override) = std::env::var("RANGA_MODELS_DIR") {
+        let trimmed = models_override.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                return parent.to_path_buf();
+            }
+        }
+    }
     let has_bundle = |dir: &Path| {
-        dir.join("models").join("runtime").is_dir()
-            || dir.join("models").join("Hy-MT3-1.8B-Q8_0.gguf").is_file()
+        let models = dir.join("models");
+        models.join("runtime").is_dir()
+            || models.join("llama").is_dir()
+            || models.join("llama-cuda").is_dir()
+            || models.join("bubble-det.onnx").is_file()
+            || models.join("Hy-MT3-1.8B-Q8_0.gguf").is_file()
     };
     if let Ok(cwd) = std::env::current_dir()
         && has_bundle(&cwd)
@@ -21,9 +37,18 @@ pub fn resolve_project_root() -> PathBuf {
         return cwd;
     }
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            if has_bundle(ancestor) {
-                return ancestor.to_path_buf();
+        let in_cargo_target = exe
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "debug" || n == "release")
+            && exe
+                .ancestors()
+                .any(|a| a.file_name().is_some_and(|n| n == "target"));
+        if in_cargo_target {
+            for ancestor in exe.ancestors().skip(1).take(4) {
+                if has_bundle(ancestor) {
+                    return ancestor.to_path_buf();
+                }
             }
         }
         if let Some(dir) = exe.parent() {
@@ -31,6 +56,18 @@ pub fn resolve_project_root() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Resolves the default `models/` directory (`RANGA_MODELS_DIR` if set, otherwise `<project_root>/models`).
+#[must_use]
+pub fn resolve_default_models_dir() -> PathBuf {
+    if let Ok(models_override) = std::env::var("RANGA_MODELS_DIR") {
+        let trimmed = models_override.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_project_root().join("models")
 }
 
 /// Resolves a potentially relative path against the active workspace/bundle root when missing in CWD.
@@ -338,9 +375,7 @@ impl Default for TranslationBackend {
     fn default() -> Self {
         Self::LocalHyMt3 {
             server_url: "http://127.0.0.1:8089/v1".to_string(),
-            model_path: resolve_project_root()
-                .join("models")
-                .join("Hy-MT3-1.8B-Q8_0.gguf"),
+            model_path: resolve_default_models_dir().join("Hy-MT3-1.8B-Q8_0.gguf"),
             llama_server_path: None,
             temperature: 0.7,
             top_p: 0.6,
@@ -404,7 +439,7 @@ impl Default for PipelineConfig {
     fn default() -> Self {
         let root = resolve_project_root();
         Self {
-            models_dir: root.join("models"),
+            models_dir: resolve_default_models_dir(),
             work_dir: root.join("artifacts").join("work"),
             proxy_url: Some("http://127.0.0.1:7897".to_string()),
             font_path: None,

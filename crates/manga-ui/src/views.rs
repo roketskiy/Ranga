@@ -1,11 +1,17 @@
 //! OpenCode Rune-style workbench views for Ranga.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
 use manga_core::PageStage;
 use manga_core::TextOrientation;
+use manga_vision::deps::DepItemState;
+use manga_vision::deps::DepItemStatus;
+use manga_vision::deps::DependencyCategory;
+use manga_vision::deps::HfSourcePolicy;
+use manga_vision::deps::RuntimeFlavor;
 use rune::Color;
 use rune::Cx;
 use rune::El;
@@ -55,7 +61,9 @@ use rune_kit::shell::TOOLBAR_HEIGHT;
 use rune_kit::shell::Toolbar;
 use rune_theme_opencode::icons as oc;
 
+use crate::state::AppUpdateState;
 use crate::state::EngineKind;
+use crate::state::PipelineTimer;
 use crate::state::PreviewMode;
 use crate::state::SettingsCategory;
 use crate::state::SingleStage;
@@ -74,11 +82,22 @@ static RESTORE: Icon = Icon {
     body: r#"<path d="M6.5 5.5V3.5H12.5V9.5H10.5M3.5 5.5H10.5V12.5H3.5Z" stroke="currentColor" fill="none" stroke-linejoin="round"/>"#,
 };
 
+static CLOCK: Icon = Icon {
+    name: "timing-clock",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" fill="none"/><path d="M8 4.5V8L10.5 9.5" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Global keyboard shortcuts matching the OpenCode desktop shell.
 pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.settings_open {
         s.settings_open = false;
         s.settings_engine_menu_open = false;
+        return true;
+    }
+    if ev.key == Key::Escape && s.setup_open && (s.setup_flavor_menu_open || s.setup_hf_menu_open) {
+        s.setup_flavor_menu_open = false;
+        s.setup_hf_menu_open = false;
         return true;
     }
     if shell::is_sidebar_toggle(ev) {
@@ -107,7 +126,19 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             .w_full()
             .h_full()
             .fill(c.bg_deep)
-            .child(col().w_full().h_full().child(build_titlebar(k, cx.is_maximized())).child(settings))
+            .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(settings))
+            .children(menus);
+    }
+
+    if state.setup_open {
+        let mut menus = Vec::new();
+        let setup = build_setup_screen(state, k, &mut menus);
+        return el()
+            .key("setup-root")
+            .w_full()
+            .h_full()
+            .fill(c.bg_deep)
+            .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(setup))
             .children(menus);
     }
 
@@ -178,21 +209,25 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             s.import_dropped_paths(paths);
             tx.instant();
         })
-        .child(col().w_full().h_full().child(build_titlebar(k, cx.is_maximized())).child(panes))
+        .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(panes))
         .children(menus)
 }
 
-fn build_titlebar(k: &Kit, maximized: bool) -> El {
+fn app_logo_pixels() -> &'static Pixels {
     static LOGO_PIXELS: OnceLock<Pixels> = OnceLock::new();
-    let logo = LOGO_PIXELS.get_or_init(|| {
+    LOGO_PIXELS.get_or_init(|| {
         let image = image::load_from_memory(crate::LOGO)
             .unwrap_or_else(|err| panic!("embedded Ranga logo must be a valid image: {err}"))
             .into_rgba8();
-        let image = image::imageops::resize(&image, 24, 24, image::imageops::FilterType::Lanczos3);
+        let image = image::imageops::resize(&image, 36, 36, image::imageops::FilterType::Lanczos3);
         let pixels = Pixels::new();
         pixels.set(image.width(), image.height(), image.into_raw());
         pixels
-    });
+    })
+}
+
+fn build_titlebar(state: &WorkbenchState, k: &Kit, maximized: bool) -> El {
+    let logo = app_logo_pixels();
     let c = &k.c;
     let (maximize_icon, maximize_label) = if maximized {
         (&RESTORE, "还原窗口")
@@ -216,7 +251,40 @@ fn build_titlebar(k: &Kit, maximized: bool) -> El {
             .on_press_tx(action)
             .child(icon(glyph, 16.0).color(c.icon_muted).a11y_hidden())
     };
-    row().key("window-titlebar")
+
+    let update_pill: Option<El> = match &state.app_update {
+        AppUpdateState::Available(rel) => Some(
+            Button::new(format!("更新 v{}", rel.version))
+                .icon(&oc::DOWNLOAD)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut WorkbenchState| s.start_app_update())
+                .build(k)
+                .no_window_drag()
+                .key("titlebar-update-download"),
+        ),
+        AppUpdateState::Downloading { progress, .. } => Some(
+            Badge::new(format!("更新中 {}%", (progress * 100.0).round() as u32))
+                .variant(BadgeVariant::Accent)
+                .build(k),
+        ),
+        AppUpdateState::Staged(staged) => Some(
+            Button::new(format!("重启更新 v{}", staged.version))
+                .icon(&oc::REFRESH)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut WorkbenchState, tx: &mut Tx| {
+                    s.apply_staged_update_and_restart(tx);
+                })
+                .build(k)
+                .no_window_drag()
+                .key("titlebar-update-restart"),
+        ),
+        _ => None,
+    };
+
+    let mut title_row = row()
+        .key("window-titlebar")
         .w_full()
         .h(TITLEBAR_HEIGHT)
         .pl(16.0)
@@ -227,7 +295,11 @@ fn build_titlebar(k: &Kit, maximized: bool) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
         .child(el().size(24.0, 24.0).pixels_fit(logo, SurfaceFit::Fit).a11y_hidden())
         .child(text("Ranga · 日漫自动翻译工作台").font(k.ty.ui_medium).color(c.text_base))
-        .child(spacer())
+        .child(spacer());
+    if let Some(pill) = update_pill {
+        title_row = title_row.child(pill);
+    }
+    title_row
         .child(button("window-minimize", "最小化", &oc::MINUS, |_, tx| tx.minimize()))
         .child(button("window-maximize", maximize_label, maximize_icon, |_, tx| tx.toggle_maximized()))
         .child(button("window-close", "关闭", &oc::CLOSE, |_, tx| tx.close_window()))
@@ -864,17 +936,81 @@ fn build_threshold_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
 }
 
 fn build_general_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
-    vec![settings_row(
-        k,
-        "自动清理中间产物",
-        "关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志",
-        Switch::new(state.auto_clean_intermediates)
-            .web()
-            .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
-            .build(k)
-            .label("自动清理中间产物")
-            .key("settings-auto-clean"),
-    )]
+    vec![
+        settings_row(
+            k,
+            "自动清理中间产物",
+            "关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志",
+            Switch::new(state.auto_clean_intermediates)
+                .web()
+                .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
+                .build(k)
+                .label("自动清理中间产物")
+                .key("settings-auto-clean"),
+        ),
+        settings_row(
+            k,
+            "运行依赖与模型管理",
+            "检查本地 CUDA、推理框架与模型权重完整性，或补充下载本地翻译模型",
+            Button::new("打开下载向导")
+                .icon(&oc::DOWNLOAD)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .disabled(state.is_busy())
+                .on_press(|s: &mut WorkbenchState| s.open_dependency_setup(true))
+                .build(k)
+                .key("settings-open-setup"),
+        ),
+        build_update_settings_row(state, k),
+    ]
+}
+
+fn build_update_settings_row(state: &WorkbenchState, k: &Kit) -> El {
+    let version = state
+        .install_receipt
+        .as_ref()
+        .map_or(env!("CARGO_PKG_VERSION"), |r| r.version.as_str());
+    let (desc, control) = match &state.app_update {
+        AppUpdateState::Portable => (
+            format!("当前版本 v{version} · 绿色便携运行模式（通过安装器安装后开启原子更新）"),
+            Badge::new("便携版").variant(BadgeVariant::Subtle).build(k),
+        ),
+        AppUpdateState::Idle => (
+            format!("当前版本 v{version} · 已接入原子更新（仅在启动时检查一次更新，运行期不轮询）"),
+            Badge::new("原子更新已就绪").variant(BadgeVariant::Subtle).build(k),
+        ),
+        AppUpdateState::Available(rel) => (
+            format!("当前版本 v{version} · 启动检查发现新版本 v{}", rel.version),
+            Button::new(format!("下载 v{}", rel.version))
+                .icon(&oc::DOWNLOAD)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut WorkbenchState| s.start_app_update())
+                .build(k)
+                .key("settings-update-download"),
+        ),
+        AppUpdateState::Downloading { progress, detail, .. } => (
+            format!("{detail} ({}%)", (progress * 100.0).round() as u32),
+            Badge::new("下载预解压中").variant(BadgeVariant::Accent).build(k),
+        ),
+        AppUpdateState::Staged(staged) => (
+            format!("新版本 v{} 已预解压校验就绪，切换时自动保留 models 目录", staged.version),
+            Button::new("立即重启更新")
+                .icon(&oc::REFRESH)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut WorkbenchState, tx: &mut Tx| {
+                    s.apply_staged_update_and_restart(tx);
+                })
+                .build(k)
+                .key("settings-update-restart"),
+        ),
+        AppUpdateState::Failed(err) => (
+            format!("更新准备失败：{err}"),
+            Badge::new("更新失败").variant(BadgeVariant::Neutral).build(k),
+        ),
+    };
+    settings_row(k, "应用版本与原子更新", &desc, control)
 }
 
 /// One settings row: title and description on the left, control on the right.
@@ -914,6 +1050,478 @@ fn settings_card(k: &Kit, category: SettingsCategory, rows: Vec<El>) -> El {
         card = card.child(r);
     }
     card
+}
+
+/// Full-window centered welcome screen for detecting and downloading missing runtime dependencies.
+fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let logo = app_logo_pixels();
+    let report = &state.setup_report;
+    let required_ready = report.required_ready();
+    let all_ready = report.all_selected_ready();
+    let (agg_done, agg_total) = report.aggregate_progress();
+    let agg_frac = if agg_total == 0 {
+        1.0
+    } else {
+        (agg_done as f32 / agg_total as f32).clamp(0.0, 1.0)
+    };
+
+    let title_style = TextStyle { size: 18.0, ..k.ty.ui_medium };
+    let gpu = report.gpu;
+    let env_badges = row()
+        .key("setup-env-badges")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Badge::new(if gpu.has_nvidia_cuda_driver {
+                "NVIDIA CUDA 驱动：已检测"
+            } else {
+                "NVIDIA CUDA 驱动：未检测到"
+            })
+            .variant(if gpu.has_nvidia_cuda_driver {
+                BadgeVariant::Accent
+            } else {
+                BadgeVariant::Subtle
+            })
+            .build(k),
+        )
+        .child(
+            Badge::new(if gpu.has_vulkan_driver {
+                "Vulkan：已支持"
+            } else {
+                "Vulkan：未检测到"
+            })
+            .variant(BadgeVariant::Neutral)
+            .build(k),
+        )
+        .child(
+            Badge::new(if gpu.has_vc_redist {
+                "VC++ 运行库：已就绪"
+            } else {
+                "VC++ 运行库：缺失"
+            })
+            .variant(if gpu.has_vc_redist {
+                BadgeVariant::Subtle
+            } else {
+                BadgeVariant::Accent
+            })
+            .build(k),
+        );
+
+    let welcome_header = col()
+        .key("setup-header")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(el().size(36.0, 36.0).pixels_fit(logo, SurfaceFit::Fit).a11y_hidden())
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(text("欢迎使用 Ranga · 运行环境与模型准备").font(title_style).color(c.text_base))
+                        .child(
+                            text(format!(
+                                "全部依赖将保存至程序同级目录：{}",
+                                report.models_dir.display()
+                            ))
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                        ),
+                ),
+        )
+        .child(env_badges);
+
+    let flavor_labels = [
+        RuntimeFlavor::Cuda.label_zh(),
+        RuntimeFlavor::DirectMlVulkan.label_zh(),
+    ];
+    let flavor_select = Select::new("setup-flavor", &flavor_labels)
+        .label("推理加速方案")
+        .width(240.0)
+        .menu_width(250.0)
+        .placement(Placement::BottomStart)
+        .current(Some(state.setup_flavor.label_zh()))
+        .open(state.setup_flavor_menu_open && !state.setup_downloading)
+        .on_toggle(|s: &mut WorkbenchState| {
+            if !s.setup_downloading {
+                s.setup_flavor_menu_open = !s.setup_flavor_menu_open;
+                s.setup_hf_menu_open = false;
+            }
+        })
+        .on_close(|s: &mut WorkbenchState| {
+            s.setup_flavor_menu_open = false;
+        })
+        .on_choose(|s: &mut WorkbenchState, label, _| {
+            s.setup_flavor_menu_open = false;
+            let chosen = if label == RuntimeFlavor::DirectMlVulkan.label_zh() {
+                RuntimeFlavor::DirectMlVulkan
+            } else {
+                RuntimeFlavor::Cuda
+            };
+            s.set_setup_flavor(chosen);
+        })
+        .build(k, menus);
+
+    let hf_labels = [
+        HfSourcePolicy::OfficialWithMirrorFallback.label_zh(),
+        HfSourcePolicy::PreferMirror.label_zh(),
+    ];
+    let hf_select = Select::new("setup-hf-source", &hf_labels)
+        .label("HuggingFace 下载源")
+        .width(240.0)
+        .menu_width(250.0)
+        .placement(Placement::BottomStart)
+        .current(Some(state.setup_hf_policy.label_zh()))
+        .open(state.setup_hf_menu_open && !state.setup_downloading)
+        .on_toggle(|s: &mut WorkbenchState| {
+            if !s.setup_downloading {
+                s.setup_hf_menu_open = !s.setup_hf_menu_open;
+                s.setup_flavor_menu_open = false;
+            }
+        })
+        .on_close(|s: &mut WorkbenchState| {
+            s.setup_hf_menu_open = false;
+        })
+        .on_choose(|s: &mut WorkbenchState, label, _| {
+            s.setup_hf_menu_open = false;
+            s.setup_hf_policy = if label == HfSourcePolicy::PreferMirror.label_zh() {
+                HfSourcePolicy::PreferMirror
+            } else {
+                HfSourcePolicy::OfficialWithMirrorFallback
+            };
+        })
+        .build(k, menus);
+
+    let config_card = setup_card(
+        "setup-config-card",
+        k,
+        vec![
+            settings_row(
+                k,
+                "加速方案",
+                "NVIDIA 显卡推荐 CUDA 12 套件；其他显卡或追求轻量可选 DirectML + Vulkan",
+                flavor_select,
+            ),
+            settings_row(
+                k,
+                "HuggingFace 下载源",
+                "官方源失败时自动切换 hf-mirror.com 镜像源，也可直接优先镜像源",
+                hf_select,
+            ),
+            settings_row(
+                k,
+                "HTTP 代理地址",
+                "留空表示直连（推荐直连 HF 镜像）；若使用本地代理可保持默认",
+                settings_input(&state.proxy_url, "代理地址", |s| &mut s.proxy_url)
+                    .width(Some(240.0))
+                    .build(k)
+                    .key("setup-proxy"),
+            ),
+            settings_row(
+                k,
+                "下载本地翻译模型（Hy-MT3-1.8B · 1.78 GB）",
+                "可选下载。若仅使用远程 OpenAI 接口翻译，可关闭此项直接跳过",
+                Switch::new(state.setup_include_translation)
+                    .web()
+                    .on_toggle(|s: &mut WorkbenchState| s.toggle_setup_translation())
+                    .build(k)
+                    .label("下载本地翻译模型")
+                    .key("setup-include-translation"),
+            ),
+        ],
+    );
+
+    let has_failed = report
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DepItemStatus::Failed(_)));
+    let primary_btn = if state.setup_downloading {
+        Button::new("停止下载")
+            .icon(&oc::STOP)
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
+            .on_press(WorkbenchState::cancel_dependency_download)
+            .build(k)
+            .key("setup-stop-download")
+    } else {
+        let label = if all_ready {
+            "全部依赖已就绪"
+        } else if has_failed {
+            "重试失败/缺失项"
+        } else {
+            "一键下载缺失依赖"
+        };
+        Button::new(label)
+            .icon(&oc::DOWNLOAD)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .disabled(all_ready)
+            .on_press(WorkbenchState::start_dependency_download)
+            .build(k)
+            .key("setup-start-download")
+    };
+
+    let recheck_btn = Button::new("重新检测")
+        .icon(&oc::REFRESH)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .disabled(state.setup_downloading)
+        .on_press(|s: &mut WorkbenchState| s.refresh_dependency_report())
+        .build(k)
+        .key("setup-recheck");
+
+    let enter_btn = Button::new("进入工作台")
+        .icon(&oc::ARROW_RIGHT)
+        .variant(if required_ready {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Regular)
+        .disabled(!required_ready || state.setup_downloading)
+        .help(if required_ready {
+            "所有核心依赖已就绪，进入 Ranga 主界面"
+        } else {
+            "请先完成基础框架与视觉模型下载"
+        })
+        .on_press(WorkbenchState::enter_workbench_from_setup)
+        .build(k)
+        .key("setup-enter");
+
+    let mut action_row = row()
+        .key("setup-actions")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(primary_btn)
+        .child(recheck_btn)
+        .child(spacer())
+        .child(enter_btn);
+
+    if !required_ready && !state.setup_downloading {
+        let skip_btn = Button::new("暂先跳过")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("跳过检测直接进入工作台（可稍后在设置中重新打开下载向导）")
+            .on_press(WorkbenchState::enter_workbench_from_setup)
+            .build(k)
+            .key("setup-skip");
+        action_row = action_row.child(skip_btn);
+    }
+
+    let mut summary_card = col()
+        .key("setup-summary-card")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(k.radius.md)
+        .border(1.0, c.border_muted)
+        .fill(c.bg_base)
+        .child(
+            Progress::new(Some(agg_frac))
+                .label(format!(
+                    "总体准备进度（{} / {}）",
+                    format_bytes_compact(agg_done),
+                    format_bytes_compact(agg_total)
+                ))
+                .show_value()
+                .build(k),
+        )
+        .child(
+            text(state.setup_status.as_str())
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+
+    if let Some(err) = &state.setup_error {
+        summary_card = summary_card.child(
+            text(format!("错误详情：{err}"))
+                .font(k.ty.caption())
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+    summary_card = summary_card.child(action_row);
+
+    let mut items_col = col().key("setup-items").w_full().gap(12.0);
+    let categories = [
+        DependencyCategory::CudaRuntime,
+        DependencyCategory::Framework,
+        DependencyCategory::VisionModels,
+        DependencyCategory::TranslationModel,
+    ];
+    for category in categories {
+        let group_items: Vec<&DepItemState> = report
+            .items
+            .iter()
+            .filter(|i| i.category == category)
+            .collect();
+        if group_items.is_empty() {
+            continue;
+        }
+        let rows: Vec<El> = group_items
+            .into_iter()
+            .map(|item| build_dep_item_row(item, k))
+            .collect();
+        items_col = items_col
+            .child(text(category.label_zh()).font(k.ty.small_medium).color(c.text_base))
+            .child(setup_card(&format!("setup-group-{category:?}"), k, rows));
+    }
+
+    let center_box = col()
+        .key("setup-center-box")
+        .w_full()
+        .max_w(760.0)
+        .px(24.0)
+        .py(24.0)
+        .gap(16.0)
+        .child(welcome_header)
+        .child(config_card)
+        .child(summary_card)
+        .child(items_col);
+
+    col()
+        .key("setup-scroll-wrap")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.bg_deep)
+        .child(
+            col()
+                .w_full()
+                .center_y()
+                .child(center_box)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full(),
+        )
+}
+
+fn setup_card(key: &str, k: &Kit, rows: Vec<El>) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .key(key.to_string())
+        .w_full()
+        .radius(k.radius.md)
+        .border(1.0, c.border_muted)
+        .fill(c.bg_base);
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            card = card.child(Divider::horizontal().build(k));
+        }
+        card = card.child(r);
+    }
+    card
+}
+
+fn build_dep_item_row(item: &DepItemState, k: &Kit) -> El {
+    let c = &k.c;
+    let total = item.total_bytes.max(item.expected_bytes).max(1);
+    let done = match item.status {
+        DepItemStatus::Present | DepItemStatus::Done => total,
+        DepItemStatus::Skipped => 0,
+        _ => item.downloaded_bytes.min(total),
+    };
+    let frac = if matches!(item.status, DepItemStatus::Skipped) {
+        0.0
+    } else {
+        (done as f32 / total as f32).clamp(0.0, 1.0)
+    };
+
+    let (badge_variant, status_color) = match &item.status {
+        DepItemStatus::Present | DepItemStatus::Done => (BadgeVariant::Accent, c.success.fg),
+        DepItemStatus::Downloading | DepItemStatus::Extracting => {
+            (BadgeVariant::Accent, c.text_base)
+        }
+        DepItemStatus::Failed(_) => (BadgeVariant::Neutral, c.danger.fg),
+        DepItemStatus::Skipped => (BadgeVariant::Subtle, c.text_faint),
+        DepItemStatus::Missing => (BadgeVariant::Neutral, c.warning.fg),
+    };
+
+    let detail_line = match &item.status {
+        DepItemStatus::Failed(err) => format!("失败：{err}"),
+        DepItemStatus::Downloading => {
+            let src = item.active_source.as_deref().unwrap_or("下载中");
+            if item.speed_bps > 0 {
+                format!("{src} · {}/s", format_bytes_compact(item.speed_bps))
+            } else {
+                src.to_string()
+            }
+        }
+        DepItemStatus::Extracting => item
+            .active_source
+            .clone()
+            .unwrap_or_else(|| "正在解压安装到目标目录…".to_string()),
+        _ => item.description.to_string(),
+    };
+
+    let size_label = if matches!(item.status, DepItemStatus::Skipped) {
+        format!("可选（约 {}）", format_bytes_compact(total))
+    } else {
+        format!(
+            "{} / {}",
+            format_bytes_compact(done),
+            format_bytes_compact(total)
+        )
+    };
+
+    col()
+        .key(format!("dep-row-{:?}", item.id))
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(item.name).font(k.ty.ui_medium).color(c.text_base))
+                .child(Badge::new(item.target_rel_path).variant(BadgeVariant::Subtle).build(k))
+                .child(spacer())
+                .child(
+                    text(item.status.label_zh())
+                        .font(k.ty.small_medium)
+                        .color(status_color),
+                )
+                .child(Badge::new(size_label).variant(badge_variant).build(k)),
+        )
+        .child(
+            text(detail_line)
+                .font(k.ty.small)
+                .color(if matches!(item.status, DepItemStatus::Failed(_)) {
+                    c.danger.fg
+                } else {
+                    c.text_muted
+                })
+                .wrap(),
+        )
+        .child(Progress::new(Some(frac)).build(k))
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn settings_input(
@@ -984,11 +1592,25 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
             .child(text(format!("{pct}%")).font(k.ty.mono).color(c.text_muted));
     }
     if !transfer_active && let Some(elapsed_label) = state.pipeline_timer.formatted_label() {
+        let chevron = if state.timing_panel_open { &oc::CHEVRON_DOWN } else { &oc::CHEVRON_RIGHT };
         status_right = status_right.child(
-            text(elapsed_label)
-                .key("pipeline-elapsed")
-                .font(k.ty.mono)
-                .color(c.text_muted),
+            row()
+                .key("timing-toggle")
+                .role("button")
+                .label("展开或收起端到端耗时分析")
+                .focusable(true)
+                .h(22.0)
+                .px(6.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .gap(4.0)
+                .hover_fill(c.hover)
+                .on_press(|s: &mut WorkbenchState| {
+                    s.timing_panel_open = !s.timing_panel_open;
+                })
+                .child(icon(&CLOCK, 13.0).color(c.icon_muted).a11y_hidden())
+                .child(text(elapsed_label).font(k.ty.mono).color(c.text_muted))
+                .child(icon(chevron, 12.0).color(c.icon_faint).a11y_hidden()),
         );
     }
     if !state.compact_toolbar {
@@ -1105,7 +1727,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
             )
     };
 
-    col()
+    let workspace = col()
         .key("main-workspace")
         .on_layout(|s: &mut WorkbenchState, [_, _, width, _]| s.compact_toolbar = width < 440.0)
         .w_full()
@@ -1113,10 +1735,156 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
         .min_h(0.0)
         .fill(c.bg_base)
         .child(status_bar)
-        .child(Divider::horizontal().build(k))
-        .child(viewport)
+        .child(Divider::horizontal().build(k));
+    if state.timing_panel_open {
+        workspace.child(build_timing_panel(state, k))
+    } else {
+        workspace.child(viewport)
+    }
 }
 
+/// Expandable end-to-end timing analysis shown under the progress band.
+fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
+    let c = &k.c;
+    let wall = match state.pipeline_timer {
+        PipelineTimer::Running { started_at } => Some(started_at.elapsed()),
+        PipelineTimer::Finished { elapsed } => Some(elapsed),
+        PipelineTimer::Idle => None,
+    };
+    let mut totals = [Duration::ZERO; 6];
+    let mut counts = [0u32; 6];
+    for timing in &state.page_timings {
+        for (i, measured) in timing.stages.iter().enumerate() {
+            if let Some(d) = measured {
+                totals[i] += *d;
+                counts[i] += 1;
+            }
+        }
+    }
+    let stage_sum: Duration = totals.iter().sum();
+
+    let mut header = row()
+        .key("timing-header")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text("端到端耗时分析").font(k.ty.ui_medium).color(c.text_base))
+        .child(spacer());
+    if let Some(wall) = wall {
+        header = header.child(text(format!("端到端 {}", fmt_dur(wall))).font(k.ty.mono).color(c.text_base));
+    }
+    header = header.child(text("点击“用时”标签收起").font(k.ty.caption()).color(c.text_faint));
+
+    let mut stage_totals = col().key("timing-stage-totals").w_full().gap(4.0);
+    for (i, stage) in SingleStage::ALL.into_iter().enumerate() {
+        let share = if stage_sum.is_zero() {
+            0.0
+        } else {
+            totals[i].as_secs_f32() / stage_sum.as_secs_f32()
+        };
+        let average = if counts[i] > 0 {
+            fmt_dur(totals[i] / counts[i])
+        } else {
+            "—".to_string()
+        };
+        stage_totals = stage_totals.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(stage.label()).font(k.ty.small).color(c.text_muted).w(96.0))
+                .child(
+                    el().w(64.0).h(4.0).radius(2.0).fill(c.border_muted).child(
+                        el().w(64.0 * share).h(4.0).radius(2.0).fill(c.border_focus),
+                    ),
+                )
+                .child(text(fmt_dur(totals[i])).font(k.ty.mono).color(c.text_base).w(70.0))
+                .child(text(format!("均 {average}")).font(k.ty.mono).color(c.text_muted).w(80.0))
+                .child(text(format!("{:.0}%", share * 100.0)).font(k.ty.mono).color(c.text_muted).w(40.0)),
+        );
+    }
+
+    let mut table = col().key("timing-page-table").w_full().gap(2.0);
+    let mut head_row = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(text("页面").font(k.ty.caption()).color(c.text_faint).grow(1.0).min_w(0.0));
+    for stage in SingleStage::ALL {
+        let short = stage.label().split_once(". ").map_or(stage.label(), |(_, name)| name);
+        head_row = head_row.child(text(short).font(k.ty.caption()).color(c.text_faint).w(58.0));
+    }
+    head_row = head_row.child(text("合计").font(k.ty.caption()).color(c.text_faint).w(64.0));
+    table = table.child(head_row);
+    for timing in &state.page_timings {
+        let mut page_row = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("#{} {}", timing.page_index + 1, timing.name))
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        let mut page_total = Duration::ZERO;
+        for measured in timing.stages {
+            if let Some(d) = measured {
+                page_total += d;
+            }
+            page_row = page_row.child(
+                text(measured.map_or_else(|| "—".to_string(), fmt_dur))
+                    .font(k.ty.mono)
+                    .color(c.text_muted)
+                    .w(58.0),
+            );
+        }
+        page_row = page_row.child(text(fmt_dur(page_total)).font(k.ty.mono).color(c.text_base).w(64.0));
+        table = table.child(page_row);
+    }
+
+    let mut body = col()
+        .key("timing-panel-body")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(header);
+    if state.page_timings.is_empty() {
+        body = body.child(
+            text("流水线启动后，这里会逐阶段记录耗时。")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    } else {
+        body = body
+            .child(stage_totals)
+            .child(Divider::horizontal().build(k))
+            .child(table);
+    }
+
+    col()
+        .key("timing-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.layer_01)
+        .child(body.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).w_full())
+}
+
+/// Compact duration label for the timing analysis tables.
+fn fmt_dur(d: Duration) -> String {
+    let secs = d.as_secs_f32();
+    if secs < 1.0 {
+        format!("{}ms", d.as_millis())
+    } else if secs < 60.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{}m{:.1}s", (secs / 60.0).floor() as u32, secs % 60.0)
+    }
+}
 fn image_pane(key: &str, badge: &str, pixels: &rune::Pixels, k: &Kit) -> El {
     let c = &k.c;
     el().key(key.to_string())

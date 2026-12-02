@@ -1,11 +1,9 @@
 //! ONNX Runtime dynamic library discovery, GPU execution provider setup, and HuggingFace model fetcher.
 
-use std::io::Read;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
 
 use ort::environment::Environment;
 use ort::ep;
@@ -77,57 +75,21 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
         ),
     ];
 
+    let cancel = AtomicBool::new(false);
     for (dest, url) in specs {
         if !dest.exists() {
-            download_file(url, dest, proxy_url)?;
+            crate::deps::download_hf_file(
+                url,
+                dest,
+                None,
+                crate::deps::HfSourcePolicy::OfficialWithMirrorFallback,
+                proxy_url,
+                &cancel,
+                |_, _, _, _| {},
+            )?;
         }
     }
     Ok(paths)
-}
-
-fn download_file(url: &str, dest: &Path, proxy_url: Option<&str>) -> Result<(), VisionError> {
-    let mut builder = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(300)));
-    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = ureq::Proxy::new(proxy_str)
-            .map_err(|err| VisionError::Download(format!("Invalid proxy URL {proxy_str}: {err}")))?;
-        builder = builder.proxy(Some(proxy));
-    }
-    let agent: ureq::Agent = builder.build().into();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|err| VisionError::Download(format!("GET {url}: {err}")))?;
-
-    let tmp = dest.with_extension("download.tmp");
-    let mut reader = resp.into_body().into_reader();
-    let mut file = std::fs::File::create(&tmp).map_err(|source| VisionError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| VisionError::Download(format!("Read {url}: {err}")))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n]).map_err(|source| VisionError::Io {
-            path: tmp.clone(),
-            source,
-        })?;
-    }
-    file.flush().map_err(|source| VisionError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    drop(file);
-    std::fs::rename(&tmp, dest).map_err(|source| VisionError::Io {
-        path: dest.to_path_buf(),
-        source,
-    })?;
-    Ok(())
 }
 
 static CACHED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);

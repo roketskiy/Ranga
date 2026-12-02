@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bubble;
+pub mod deps;
 pub mod inpaint;
 pub mod ocr;
 pub mod overlay;
@@ -184,6 +185,8 @@ pub enum VisionError {
     },
     #[error("Model download error: {0}")]
     Download(String),
+    #[error("Download cancelled")]
+    Cancelled,
     #[error("ONNX runtime library not found: {0}")]
     RuntimeNotFound(String),
     #[error("ONNX execution provider: {0}")]

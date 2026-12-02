@@ -198,9 +198,18 @@ Invoke-Step -Title "Staging release package ($packageName)" -Action {
         ""
         "Notes:"
         "- Double-click manga-ui.exe to launch the desktop workbench."
-        "- If Bundle Mode is 'none', keep manga-ui.exe inside target\\release or copy a 'models' folder next to it."
+        "- If Bundle Mode is 'none', run Ranga-Setup.exe or double-click manga-ui.exe to download CUDA/DirectML/models from the built-in setup screen."
     )
     Set-Content -LiteralPath (Join-Path $stageDir 'RELEASE_INFO.txt') -Value $infoLines -Encoding UTF8
+}
+
+Invoke-Step -Title 'Building lightweight Mac-style installer (Ranga-Setup.exe)' -Action {
+    $setupOutName = "Ranga-v$version-$timestamp-$gitSha-win64-Setup.exe"
+    $setupScript = Join-Path $PSScriptRoot 'build_setup.ps1'
+    & $setupScript -Release -SkipAppBuild -StaticCrt -OutDir $outBase -SetupName $setupOutName
+    if ($LASTEXITCODE -ne 0) {
+        throw "build_setup.ps1 failed with exit code $LASTEXITCODE"
+    }
 }
 
 if ($Zip) {
