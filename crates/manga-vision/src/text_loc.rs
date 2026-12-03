@@ -1,4 +1,4 @@
-//! Stage 2: Fine-grained text-line localization via the PP-OCRv6 manga detector.
+//! Stage 2: Fine-grained text-line localization via the PP-OCRv6 medium detector.
 
 use image::DynamicImage;
 use image::RgbImage;
@@ -34,6 +34,10 @@ struct DetMap {
     scale_y: f32,
 }
 
+struct DetComponent {
+    boundary: Vec<Point>,
+}
+
 /// Locates precise text lines in detected regions and filters furigana.
 pub fn locate_text_lines(
     env: &Environment,
@@ -45,10 +49,17 @@ pub fn locate_text_lines(
     furigana_ratio: f32,
 ) -> Result<(), VisionError> {
     let mut session = build_session(env, &models.ppocr_det)?;
-    locate_text_lines_with_session(&mut session, image, regions, masks, det_thresh, furigana_ratio)
+    locate_text_lines_with_session(
+        &mut session,
+        image,
+        regions,
+        masks,
+        det_thresh,
+        furigana_ratio,
+    )
 }
 
-/// Runs Stage 2 text-line location using a preloaded PP-OCRv6 manga detector.
+/// Runs Stage 2 text-line location using a preloaded PP-OCRv6 medium detector.
 pub fn locate_text_lines_with_session(
     session: &mut Session,
     image: &DynamicImage,
@@ -80,10 +91,10 @@ pub fn locate_text_lines_with_session(
         let (crop_x, crop_y, crop_w, crop_h) = region_crop_bounds(&rgb, region);
         let bubble_mask = masks.bubble_masks.get(&region.id);
         let mut lines = if let Some(ref det) = full_det {
-            let dx0 = ((crop_x as f32 * det.scale_x).floor() as u32)
-                .min(det.det_w.saturating_sub(1));
-            let dy0 = ((crop_y as f32 * det.scale_y).floor() as u32)
-                .min(det.det_h.saturating_sub(1));
+            let dx0 =
+                ((crop_x as f32 * det.scale_x).floor() as u32).min(det.det_w.saturating_sub(1));
+            let dy0 =
+                ((crop_y as f32 * det.scale_y).floor() as u32).min(det.det_h.saturating_sub(1));
             let dx1 = (((crop_x + crop_w) as f32 * det.scale_x).ceil() as u32)
                 .min(det.det_w)
                 .max(dx0 + 1);
@@ -160,6 +171,7 @@ pub fn locate_text_lines_with_session(
                 polygon: region.contour.clone(),
                 bbox: region.bbox,
                 orientation,
+                angle_degrees: None,
                 is_furigana: false,
                 text_ja: String::new(),
                 confidence: 0.0,
@@ -176,7 +188,11 @@ pub fn locate_text_lines_with_session(
 
 fn region_crop_bounds(rgb: &RgbImage, region: &BubbleRegion) -> (u32, u32, u32, u32) {
     let (img_w, img_h) = rgb.dimensions();
-    let pad = if region.kind == BubbleKind::Speech { 6 } else { 14 };
+    let pad = if region.kind == BubbleKind::Speech {
+        6
+    } else {
+        14
+    };
     let crop_x = (region.bbox.x.floor() as i32 - pad).max(0) as u32;
     let crop_y = (region.bbox.y.floor() as i32 - pad).max(0) as u32;
     let crop_r = (region.bbox.right().ceil() as i32 + pad).min(img_w as i32) as u32;
@@ -215,7 +231,7 @@ fn run_det_on_roi(
     let out_w = shape.get(3).copied().unwrap_or(0);
     if out_h < det_h as usize || out_w < det_w as usize {
         return Err(VisionError::Shape(format!(
-            "PP-OCRv6 manga det output shape mismatch: {shape:?}"
+            "PP-OCRv6 medium det output shape mismatch: {shape:?}"
         )));
     }
     let flat = match prob.as_slice() {
@@ -234,7 +250,7 @@ fn run_det_on_roi(
 
 #[allow(clippy::too_many_arguments)]
 fn build_text_lines(
-    raw_boxes: &[(u32, u32, u32, u32)],
+    raw_boxes: &[DetComponent],
     region: &BubbleRegion,
     bubble_mask: Option<&BubbleMask>,
     img_origin_x: u32,
@@ -248,22 +264,54 @@ fn build_text_lines(
     next_line_id: &mut usize,
 ) -> Vec<TextLine> {
     let mut lines = Vec::new();
-    for &(bx, by, bw, bh) in raw_boxes {
-        let map_x = img_origin_x as f32 + (det_origin_x + bx) as f32 / scale_x;
-        let map_y = img_origin_y as f32 + (det_origin_y + by) as f32 / scale_y;
-        let map_w = bw as f32 / scale_x;
-        let map_h = bh as f32 / scale_y;
-        let is_vertical_raw = map_h > map_w * 1.35;
-        let (expand_x, expand_y) = if is_vertical_raw {
-            ((map_w * 0.14).clamp(4.0, 14.0), (map_h * 0.08).clamp(4.0, 14.0))
-        } else {
-            ((map_w * 0.08).clamp(4.0, 14.0), (map_h * 0.18).clamp(5.0, 16.0))
+    for component in raw_boxes {
+        let points: Vec<Point> = component
+            .boundary
+            .iter()
+            .map(|point| Point {
+                x: img_origin_x as f32 + (det_origin_x as f32 + point.x) / scale_x,
+                y: img_origin_y as f32 + (det_origin_y as f32 + point.y) / scale_y,
+            })
+            .collect();
+        let Some((mut polygon, long_angle, aspect)) = minimum_area_box(points) else {
+            continue;
         };
-        let gx = (map_x - expand_x).max(0.0);
-        let gy = (map_y - expand_y).max(0.0);
-        let gr = (map_x + map_w + expand_x).min(img_w as f32);
-        let gb = (map_y + map_h + expand_y).min(img_h as f32);
-        let rect = Rect::new(gx, gy, gr - gx, gb - gy);
+        // DB outputs shrunk text regions. Expand along the fitted axes, preserving the skew.
+        let center = Point {
+            x: polygon.iter().map(|p| p.x).sum::<f32>() / 4.0,
+            y: polygon.iter().map(|p| p.y).sum::<f32>() / 4.0,
+        };
+        let edge_x = (polygon[1].x - polygon[0].x, polygon[1].y - polygon[0].y);
+        let edge_y = (polygon[3].x - polygon[0].x, polygon[3].y - polygon[0].y);
+        let len_x = edge_x.0.hypot(edge_x.1).max(0.001);
+        let len_y = edge_y.0.hypot(edge_y.1).max(0.001);
+        let pad_x = (len_x * 0.14).clamp(4.0, 14.0);
+        let pad_y = (len_y * 0.14).clamp(4.0, 14.0);
+        for point in &mut polygon {
+            let dx = point.x - center.x;
+            let dy = point.y - center.y;
+            let along_x = dx * edge_x.0 / len_x + dy * edge_x.1 / len_x;
+            let along_y = dx * edge_y.0 / len_y + dy * edge_y.1 / len_y;
+            point.x = (point.x
+                + along_x.signum() * pad_x * edge_x.0 / len_x
+                + along_y.signum() * pad_y * edge_y.0 / len_y)
+                .clamp(0.0, img_w as f32);
+            point.y = (point.y
+                + along_x.signum() * pad_x * edge_x.1 / len_x
+                + along_y.signum() * pad_y * edge_y.1 / len_y)
+                .clamp(0.0, img_h as f32);
+        }
+        let left = polygon.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let top = polygon.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let right = polygon
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let bottom = polygon
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let rect = Rect::new(left, top, right - left, bottom - top);
 
         if rect.width < 6.0 || rect.height < 6.0 {
             continue;
@@ -278,24 +326,31 @@ fn build_text_lines(
             }
         }
 
-        let orientation = if rect.height > rect.width * 1.35 {
+        let degrees = long_angle.to_degrees().rem_euclid(180.0);
+        let orientation = if (aspect < 1.35 && rect.height > rect.width * 1.35)
+            || (aspect >= 1.35 && (45.0..135.0).contains(&degrees))
+        {
             TextOrientation::Vertical
         } else {
             TextOrientation::Horizontal
         };
-
-        let polygon = vec![
-            Point { x: rect.x, y: rect.y },
-            Point { x: rect.right(), y: rect.y },
-            Point { x: rect.right(), y: rect.bottom() },
-            Point { x: rect.x, y: rect.bottom() },
-        ];
+        let angle_degrees = if aspect >= 1.35 {
+            let axis = if orientation == TextOrientation::Vertical {
+                90.0
+            } else {
+                0.0
+            };
+            Some((degrees - axis + 90.0).rem_euclid(180.0) - 90.0)
+        } else {
+            None
+        };
 
         lines.push(TextLine {
             id: *next_line_id,
             polygon,
             bbox: rect,
             orientation,
+            angle_degrees,
             is_furigana: false,
             text_ja: String::new(),
             confidence: 0.0,
@@ -334,7 +389,11 @@ fn copy_crop_bgr_imagenet(
     let plane_len = tensor.shape()[2] * dst_w;
     let inv255 = 1.0f32 / 255.0;
     let (m0, m1, m2) = (IMAGENET_MEAN[0], IMAGENET_MEAN[1], IMAGENET_MEAN[2]);
-    let (s0, s1, s2) = (1.0 / IMAGENET_STD[0], 1.0 / IMAGENET_STD[1], 1.0 / IMAGENET_STD[2]);
+    let (s0, s1, s2) = (
+        1.0 / IMAGENET_STD[0],
+        1.0 / IMAGENET_STD[1],
+        1.0 / IMAGENET_STD[2],
+    );
 
     if let Some(dst) = tensor.as_slice_mut() {
         let (p0, rest) = dst.split_at_mut(plane_len);
@@ -366,7 +425,7 @@ fn extract_connected_boxes_roi(
     h: u32,
     threshold: f32,
     min_area: u32,
-) -> Vec<(u32, u32, u32, u32)> {
+) -> Vec<DetComponent> {
     let prob = &det.prob;
     let stride = det.stride;
     let total = (w * h) as usize;
@@ -387,18 +446,11 @@ fn extract_connected_boxes_roi(
             }
             visited[idx] = 1;
             stack.push((sx, sy));
-            let mut min_x = sx;
-            let mut max_x = sx;
-            let mut min_y = sy;
-            let mut max_y = sy;
             let mut area = 0u32;
+            let mut boundary = Vec::new();
 
             while let Some((cx, cy)) = stack.pop() {
                 area += 1;
-                min_x = min_x.min(cx);
-                max_x = max_x.max(cx);
-                min_y = min_y.min(cy);
-                max_y = max_y.max(cy);
 
                 let neighbors = [
                     (cx.wrapping_sub(1), cy),
@@ -406,30 +458,121 @@ fn extract_connected_boxes_roi(
                     (cx, cy.wrapping_sub(1)),
                     (cx, cy + 1),
                 ];
+                let mut is_boundary = false;
                 for (nx, ny) in neighbors {
                     if nx >= wi || ny >= hi {
+                        is_boundary = true;
                         continue;
                     }
                     let n_idx = ny * wi + nx;
+                    if prob[(oy + ny) * stride + (ox + nx)] <= threshold {
+                        is_boundary = true;
+                    }
                     if visited[n_idx] == 0 && prob[(oy + ny) * stride + (ox + nx)] > threshold {
                         visited[n_idx] = 1;
                         stack.push((nx, ny));
                     }
                 }
+                if is_boundary {
+                    boundary.push(Point {
+                        x: cx as f32,
+                        y: cy as f32,
+                    });
+                }
             }
 
             if area >= min_area {
-                boxes.push((
-                    min_x as u32,
-                    min_y as u32,
-                    (max_x - min_x + 1) as u32,
-                    (max_y - min_y + 1) as u32,
-                ));
+                boxes.push(DetComponent { boundary });
             }
         }
     }
 
     boxes
+}
+
+// Fit the minimum-area rectangle to the convex hull in image coordinates. Working after
+// rescaling is important because the detector's horizontal and vertical scales can differ.
+fn minimum_area_box(mut points: Vec<Point>) -> Option<(Vec<Point>, f32, f32)> {
+    if points.len() < 3 {
+        return None;
+    }
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+    if points.len() < 3 {
+        return None;
+    }
+    fn cross(a: Point, b: Point, c: Point) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+    let mut hull: Vec<Point> = Vec::new();
+    for &point in &points {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0.0 {
+            hull.pop();
+        }
+        hull.push(point);
+    }
+    let lower_len = hull.len();
+    for &point in points.iter().rev().skip(1) {
+        while hull.len() > lower_len
+            && cross(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0.0
+        {
+            hull.pop();
+        }
+        hull.push(point);
+    }
+    hull.pop();
+    if hull.len() < 3 {
+        return None;
+    }
+
+    let mut best_area = f32::INFINITY;
+    let mut best = None;
+    for index in 0..hull.len() {
+        let a = hull[index];
+        let b = hull[(index + 1) % hull.len()];
+        let length = (b.x - a.x).hypot(b.y - a.y);
+        if length <= f32::EPSILON {
+            continue;
+        }
+        let ux = (b.x - a.x) / length;
+        let uy = (b.y - a.y) / length;
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for point in &hull {
+            let u = point.x * ux + point.y * uy;
+            let v = -point.x * uy + point.y * ux;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let width = max_u - min_u;
+        let height = max_v - min_v;
+        let area = width * height;
+        if area > f32::EPSILON && area < best_area {
+            best_area = area;
+            let corner = |u: f32, v: f32| Point {
+                x: u * ux - v * uy,
+                y: u * uy + v * ux,
+            };
+            let polygon = vec![
+                corner(min_u, min_v),
+                corner(max_u, min_v),
+                corner(max_u, max_v),
+                corner(min_u, max_v),
+            ];
+            let angle = uy.atan2(ux)
+                + if height > width {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                };
+            best = Some((polygon, angle, width.max(height) / width.min(height)));
+        }
+    }
+    best
 }
 
 /// Filters thin furigana columns adjacent to main kanji columns and sorts lines in reading order.
@@ -440,10 +583,7 @@ fn mark_furigana_and_sort(lines: &mut [TextLine], furigana_ratio: f32, page_scal
             .filter(|l| l.orientation == TextOrientation::Vertical)
             .count();
         if vertical_count * 2 >= lines.len() {
-            let max_width = lines
-                .iter()
-                .map(|l| l.bbox.width)
-                .fold(0.0f32, f32::max);
+            let max_width = lines.iter().map(|l| l.bbox.width).fold(0.0f32, f32::max);
             let snapshot: Vec<Rect> = lines.iter().map(|l| l.bbox).collect();
             for (idx, line) in lines.iter_mut().enumerate() {
                 if line.bbox.width < max_width * furigana_ratio

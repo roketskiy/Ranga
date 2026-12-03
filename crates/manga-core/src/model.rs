@@ -218,6 +218,10 @@ pub struct TextLine {
     pub polygon: Vec<Point>,
     pub bbox: Rect,
     pub orientation: TextOrientation,
+    /// Clockwise skew in degrees relative to the nearest horizontal or vertical axis.
+    /// `None` means the line angle could not be estimated reliably.
+    #[serde(default)]
+    pub angle_degrees: Option<f32>,
     /// Furigana ruby lines are filtered from OCR output while still erased in inpainting.
     pub is_furigana: bool,
     pub text_ja: String,
@@ -426,7 +430,7 @@ fn default_bubble_score_thresh() -> f32 {
 }
 
 fn default_text_det_thresh() -> f32 {
-    0.15
+    0.2
 }
 
 fn default_furigana_ratio() -> f32 {

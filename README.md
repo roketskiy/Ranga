@@ -45,11 +45,13 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 | Stage | Purpose | Model and engine |
 | :--- | :--- | :--- |
 | 1. Bubble detection | Locate speech bubbles and external text regions, and extract bubble masks | `bubble-det.onnx` (RT-DETR) and `bubble-seg.onnx` (YOLO-Seg) via ONNX Runtime |
-| 2. Text line location | Find text lines inside bubbles and filter small furigana by width ratio | `ppocrv6-manga-det.onnx` (PP-OCRv6 manga) via ONNX Runtime |
+| 2. Text line location | Find text lines and estimate their skew, filtering small furigana by width ratio | `ppocrv6-medium-det.onnx` (PP-OCRv6 medium) via ONNX Runtime |
 | 3. Manga OCR | Recognize vertical and horizontal Japanese manga text | `PaddleOCR-VL-1.6-manga-v6.gguf` and `mmproj` via `llama-server` |
 | 4. Inpainting | Erase original Japanese text with adaptive fill or neural inpainting | `lama-manga-dynamic.onnx` (LaMa) via ONNX Runtime |
 | 5. Translation | Translate extracted text to Chinese using one active engine | Local `Hy-MT3-1.8B-Q8_0.gguf` via `llama-server` or remote OpenAI API |
 | 6. Typesetting and export | Render Chinese vertical or horizontal text into bubble safe boxes and pack output | Embedded `LXGWMarkerGothic-Regular.ttf` via `swash` and `skrifa` |
+
+Each text line in the page JSON contains a rotated `polygon` and `angle_degrees`: clockwise skew relative to the nearest horizontal or vertical axis. The angle is `null` when the line shape is ambiguous. Inpainting and typesetting still use axis-aligned bounds and do not rotate translated text.
 
 ## Desktop controls and CLI reference
 
@@ -65,7 +67,7 @@ You can also run the full pipeline or individual stages from `manga-cli.exe`.
 manga-cli.exe archive-roundtrip <input> <output>
 manga-cli.exe translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]
 manga-cli.exe stage-bubbles <image|page.json> <out_dir> [--thresh 0.45] [--no-yolo-seg]
-manga-cli.exe stage-textloc <page.json|image> <out_dir> [--thresh 0.15] [--furigana-ratio 0.52]
+manga-cli.exe stage-textloc <page.json|image> <out_dir> [--thresh 0.2] [--furigana-ratio 0.52]
 manga-cli.exe stage-ocr <page.json|image> <out_dir>
 manga-cli.exe stage-inpaint <page.json|image> <out_dir> [--no-lama] [--pad 6]
 manga-cli.exe stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]
@@ -94,7 +96,7 @@ Ranga downloads CUDA 12.9 and cuDNN 9 from NVIDIA's official Windows `.whl` pack
 	├── llama/                     # llama-server.exe (Vulkan build)
 	├── bubble-det.onnx
 	├── bubble-seg.onnx
-	├── ppocrv6-manga-det.onnx
+├── ppocrv6-medium-det.onnx
 	├── PaddleOCR-VL-1.6-manga-v6.gguf
 	├── PaddleOCR-VL-1.6-manga-v6-mmproj.gguf
 	├── lama-manga-dynamic.onnx

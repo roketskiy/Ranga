@@ -33,7 +33,7 @@ impl ModelPaths {
             models_dir: models_dir.to_path_buf(),
             bubble_det: models_dir.join("bubble-det.onnx"),
             bubble_seg: models_dir.join("bubble-seg.onnx"),
-            ppocr_det: models_dir.join("ppocrv6-manga-det.onnx"),
+            ppocr_det: models_dir.join("ppocrv6-medium-det.onnx"),
             ocr_vlm_model: models_dir.join("PaddleOCR-VL-1.6-manga-v6.gguf"),
             ocr_vlm_mmproj: models_dir.join("PaddleOCR-VL-1.6-manga-v6-mmproj.gguf"),
             lama_inpaint: models_dir.join("lama-manga-dynamic.onnx"),
@@ -59,7 +59,7 @@ pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<Model
         ),
         (
             &paths.ppocr_det,
-            "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx",
         ),
         (
             &paths.ocr_vlm_model,

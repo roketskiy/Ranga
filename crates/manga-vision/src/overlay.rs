@@ -5,6 +5,7 @@ use image::Rgba;
 use image::RgbaImage;
 use manga_core::BubbleKind;
 use manga_core::BubbleRegion;
+use manga_core::Point;
 use manga_core::Rect;
 
 /// Renders a visual inspection RGBA image with bubble masks, safe boxes, and text line boxes.
@@ -27,11 +28,40 @@ pub fn render_detection_overlay(image: &DynamicImage, regions: &[BubbleRegion]) 
             } else {
                 Rgba([255, 195, 30, 255])
             };
-            draw_rect_outline(&mut rgba, &line.bbox, line_color, 2);
+            if line.polygon.len() >= 3 {
+                for index in 0..line.polygon.len() {
+                    draw_line(
+                        &mut rgba,
+                        line.polygon[index],
+                        line.polygon[(index + 1) % line.polygon.len()],
+                        line_color,
+                    );
+                }
+            } else {
+                draw_rect_outline(&mut rgba, &line.bbox, line_color, 2);
+            }
         }
     }
 
     rgba
+}
+
+fn draw_line(img: &mut RgbaImage, from: Point, to: Point, color: Rgba<u8>) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let steps = dx.abs().max(dy.abs()).ceil() as usize;
+    for index in 0..=steps {
+        let t = if steps == 0 {
+            0.0
+        } else {
+            index as f32 / steps as f32
+        };
+        let x = (from.x + dx * t).round() as i32;
+        let y = (from.y + dy * t).round() as i32;
+        if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+            img.put_pixel(x as u32, y as u32, color);
+        }
+    }
 }
 
 fn draw_rect_outline(img: &mut RgbaImage, rect: &Rect, color: Rgba<u8>, thickness: i32) {

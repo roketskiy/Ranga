@@ -45,11 +45,13 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 | 阶段 | 功能说明 | 使用模型与引擎 |
 | :--- | :--- | :--- |
 | 1. 气泡检测与分割 | 识别对话气泡与框外文本区域，提取气泡精确轮廓掩膜 | `bubble-det.onnx` (RT-DETR) 与 `bubble-seg.onnx` (YOLO-Seg)，经由 ONNX Runtime 运行 |
-| 2. 文字行定位 | 定位气泡内部文字行坐标，按宽度阈值过滤注音假名 | `ppocrv6-manga-det.onnx` (PP-OCRv6 manga)，经由 ONNX Runtime 运行 |
+| 2. 文字行定位 | 定位文字行并估计倾斜角度，按宽度阈值过滤注音假名 | `ppocrv6-medium-det.onnx` (PP-OCRv6 medium)，经由 ONNX Runtime 运行 |
 | 3. 日漫 OCR | 识别竖排与横排日文漫画文本内容 | `PaddleOCR-VL-1.6-manga-v6.gguf` 与配套 `mmproj`，经由 `llama-server` 运行 |
 | 4. 背景擦除修补 | 擦除原始日文，按气泡特征自适应纯色填充或神经网络修补网点背景 | `lama-manga-dynamic.onnx` (LaMa)，经由 ONNX Runtime 运行 |
 | 5. 日译中翻译 | 通过单一选定引擎将日文译为中文并应用术语表替换 | 本地 `Hy-MT3-1.8B-Q8_0.gguf` (`llama-server`) 或远程 OpenAI API |
 | 6. 竖横排嵌字与导出 | 在气泡安全框内自适应排版中文，合成图像并导出目标格式 | 内嵌字体 `LXGWMarkerGothic-Regular.ttf`，经由 `swash` 与 `skrifa` 渲染 |
+
+文字定位结果在页面 JSON 的每个文字行中记录旋转框 `polygon` 和倾斜角度 `angle_degrees`。角度相对最近的横轴或竖轴，顺时针为正；形状不足以可靠判断时为 `null`。现有去字和嵌字仍使用水平包围框，不会根据角度旋转译文。
 
 ## 桌面端操作与命令行用法
 
@@ -65,7 +67,7 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 manga-cli.exe archive-roundtrip <input> <output>
 manga-cli.exe translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]
 manga-cli.exe stage-bubbles <image|page.json> <out_dir> [--thresh 0.45] [--no-yolo-seg]
-manga-cli.exe stage-textloc <page.json|image> <out_dir> [--thresh 0.15] [--furigana-ratio 0.52]
+manga-cli.exe stage-textloc <page.json|image> <out_dir> [--thresh 0.2] [--furigana-ratio 0.52]
 manga-cli.exe stage-ocr <page.json|image> <out_dir>
 manga-cli.exe stage-inpaint <page.json|image> <out_dir> [--no-lama] [--pad 6]
 manga-cli.exe stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]
@@ -94,7 +96,7 @@ CUDA 12.9 与 cuDNN 9 运行库直接从 PyPI 上的 NVIDIA 官方 Windows `.whl
 	├── llama/                     # llama-server.exe (Vulkan 通用版本)
 	├── bubble-det.onnx
 	├── bubble-seg.onnx
-	├── ppocrv6-manga-det.onnx
+├── ppocrv6-medium-det.onnx
 	├── PaddleOCR-VL-1.6-manga-v6.gguf
 	├── PaddleOCR-VL-1.6-manga-v6-mmproj.gguf
 	├── lama-manga-dynamic.onnx

@@ -336,11 +336,11 @@ const HF_MODEL_SPECS: [HfModelSpec; 7] = [
     },
     HfModelSpec {
         id: DependencyId::PpocrDet,
-        name: "文字行定位模型 (PP-OCRv6)",
+        name: "文字行定位模型 (PP-OCRv6 medium)",
         description: "定位精细文字行并分离注音假名",
-        rel_path: "ppocrv6-manga-det.onnx",
-        url: "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a/det/manga_det.onnx",
-        expected_bytes: 1_816_958,
+        rel_path: "ppocrv6-medium-det.onnx",
+        url: "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx",
+        expected_bytes: 62_032_837,
         optional: false,
     },
     HfModelSpec {
