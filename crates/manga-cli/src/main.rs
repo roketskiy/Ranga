@@ -390,11 +390,15 @@ fn parse_deps_opts(args: &[String]) -> (PathBuf, Option<manga_vision::deps::Runt
 fn cmd_deps_check(args: &[String]) -> anyhow::Result<()> {
     let (models_dir, flavor_override, include_translation) = parse_deps_opts(args);
     let report = manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
+    let needs_setup = manga_vision::deps::needs_initial_setup(&models_dir);
+    let default_tr = manga_vision::deps::should_default_include_translation(&models_dir);
     println!(
-        "models_dir={} recommended={:?} required_ready={} nvidia_cuda={} vulkan={} vc_redist={}",
+        "models_dir={} recommended={:?} required_ready={} needs_setup={} default_include_translation={} nvidia_cuda={} vulkan={} vc_redist={}",
         report.models_dir.display(),
         report.recommended_flavor,
         report.required_ready(),
+        needs_setup,
+        default_tr,
         report.gpu.has_nvidia_cuda_driver,
         report.gpu.has_vulkan_driver,
         report.gpu.has_vc_redist

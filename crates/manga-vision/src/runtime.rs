@@ -12,6 +12,10 @@ use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
 use crate::VisionError;
+use crate::deps::DependencyId;
+use crate::deps::HfSourcePolicy;
+use crate::deps::ensure_hf_model;
+use crate::deps::model_rel_path;
 
 /// Resolved local paths for every vision model file.
 #[derive(Clone, Debug)]
@@ -26,70 +30,45 @@ pub struct ModelPaths {
 }
 
 impl ModelPaths {
-    /// Builds expected paths under `models_dir`.
+    /// Builds expected paths under `models_dir` from the single dependency catalog.
     #[must_use]
     pub fn under(models_dir: &Path) -> Self {
         Self {
             models_dir: models_dir.to_path_buf(),
-            bubble_det: models_dir.join("bubble-det.onnx"),
-            bubble_seg: models_dir.join("bubble-seg.onnx"),
-            ppocr_det: models_dir.join("ppocrv6-medium-det.onnx"),
-            ocr_vlm_model: models_dir.join("PaddleOCR-VL-1.6-manga-v6.gguf"),
-            ocr_vlm_mmproj: models_dir.join("PaddleOCR-VL-1.6-manga-v6-mmproj.gguf"),
-            lama_inpaint: models_dir.join("lama-manga-dynamic.onnx"),
+            bubble_det: models_dir.join(model_rel_path(DependencyId::BubbleDet)),
+            bubble_seg: models_dir.join(model_rel_path(DependencyId::BubbleSeg)),
+            ppocr_det: models_dir.join(model_rel_path(DependencyId::PpocrDet)),
+            ocr_vlm_model: models_dir.join(model_rel_path(DependencyId::OcrVlmModel)),
+            ocr_vlm_mmproj: models_dir.join(model_rel_path(DependencyId::OcrVlmMmproj)),
+            lama_inpaint: models_dir.join(model_rel_path(DependencyId::LamaInpaint)),
         }
     }
 }
 
-/// Ensures all required vision models exist under `models_dir`, downloading missing files.
+/// Ensures all required vision models exist under `models_dir` and match manifest expectations.
 pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<ModelPaths, VisionError> {
     std::fs::create_dir_all(models_dir).map_err(|source| VisionError::Io {
         path: models_dir.to_path_buf(),
         source,
     })?;
-    let paths = ModelPaths::under(models_dir);
-    let specs: [(&Path, &str); 6] = [
-        (
-            &paths.bubble_det,
-            "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector.onnx",
-        ),
-        (
-            &paths.bubble_seg,
-            "https://huggingface.co/NeuronCState/manga109-segmentation-bubble-onnx/resolve/main/best.onnx",
-        ),
-        (
-            &paths.ppocr_det,
-            "https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/resolve/61323801669c338b7891481ec7bac61ce31b576a/inference.onnx",
-        ),
-        (
-            &paths.ocr_vlm_model,
-            "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6.gguf",
-        ),
-        (
-            &paths.ocr_vlm_mmproj,
-            "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6-mmproj.gguf",
-        ),
-        (
-            &paths.lama_inpaint,
-            "https://huggingface.co/ogkalu/lama-manga-onnx-dynamic/resolve/main/lama-manga-dynamic.onnx",
-        ),
-    ];
-
     let cancel = AtomicBool::new(false);
-    for (dest, url) in specs {
-        if !dest.exists() {
-            crate::deps::download_hf_file(
-                url,
-                dest,
-                None,
-                crate::deps::HfSourcePolicy::OfficialWithMirrorFallback,
-                proxy_url,
-                &cancel,
-                |_, _, _, _| {},
-            )?;
-        }
+    for id in [
+        DependencyId::BubbleDet,
+        DependencyId::BubbleSeg,
+        DependencyId::PpocrDet,
+        DependencyId::OcrVlmModel,
+        DependencyId::OcrVlmMmproj,
+        DependencyId::LamaInpaint,
+    ] {
+        ensure_hf_model(
+            id,
+            models_dir,
+            HfSourcePolicy::OfficialWithMirrorFallback,
+            proxy_url,
+            &cancel,
+        )?;
     }
-    Ok(paths)
+    Ok(ModelPaths::under(models_dir))
 }
 
 static CACHED_ORT_ENV: Mutex<Option<Environment>> = Mutex::new(None);

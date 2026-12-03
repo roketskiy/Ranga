@@ -319,13 +319,21 @@ impl WorkbenchState {
         let font_scale_str = format!("{:.2}", config.default_font_scale);
         let local_model = match &config.backend {
             TranslationBackend::LocalHyMt3 { model_path, .. } => model_path.display().to_string(),
-            TranslationBackend::RemoteOpenAi { .. } => "models/Hy-MT3-1.8B-Q8_0.gguf".to_string(),
+            TranslationBackend::RemoteOpenAi { .. } => {
+                format!("models/{}", manga_vision::deps::translation_model_rel_path())
+            }
         };
-        let setup_report = manga_vision::deps::inspect_dependencies(&config.models_dir, None, true);
+        let setup_include_translation =
+            manga_vision::deps::should_default_include_translation(&config.models_dir);
+        let setup_report = manga_vision::deps::inspect_dependencies(
+            &config.models_dir,
+            None,
+            setup_include_translation,
+        );
         let setup_flavor = setup_report.recommended_flavor;
         let setup_open = manga_vision::deps::needs_initial_setup(&config.models_dir);
         let setup_status = if setup_open {
-            "检测到运行所需的部分依赖缺失，请一键下载到程序同级 models 目录".to_string()
+            "检测到运行所需依赖缺失或需更新，请一键补全到程序同级 models 目录".to_string()
         } else {
             "所有核心运行依赖已就绪".to_string()
         };
@@ -420,7 +428,7 @@ impl WorkbenchState {
             setup_open,
             setup_flavor,
             setup_hf_policy: HfSourcePolicy::OfficialWithMirrorFallback,
-            setup_include_translation: true,
+            setup_include_translation,
             setup_flavor_menu_open: false,
             setup_hf_menu_open: false,
             setup_downloading: false,
@@ -808,6 +816,8 @@ impl WorkbenchState {
         self.sync_bubble_edits();
         self.scratch_edit = TextEdit::default();
         self.pipeline_timer.reset();
+        self.timing_panel_open = false;
+        self.page_timings.clear();
         self.current_stage_label = "待命".to_string();
 
         if self.auto_clean_intermediates && !self.demo_mode {
@@ -1754,7 +1764,7 @@ impl WorkbenchState {
             .project
             .config
             .models_dir
-            .join("Hy-MT3-1.8B-Q8_0.gguf")
+            .join(manga_vision::deps::translation_model_rel_path())
             .is_file();
         if !self.setup_include_translation && !local_mt_exists {
             self.engine_kind = EngineKind::RemoteOpenAi;

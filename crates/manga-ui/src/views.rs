@@ -100,6 +100,10 @@ pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         s.setup_hf_menu_open = false;
         return true;
     }
+    if ev.key == Key::Escape && s.timing_panel_open && !s.settings_open && !s.setup_open {
+        s.timing_panel_open = false;
+        return true;
+    }
     if shell::is_sidebar_toggle(ev) {
         s.sidebar_pane.toggle();
         return true;
@@ -481,6 +485,38 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .build(k)
         .key("export-folder");
 
+    let timing_hint = if state.timing_panel_open {
+        "关闭端到端耗时分析面板"
+    } else {
+        "打开端到端耗时分析面板"
+    };
+    let timing_btn = if compact {
+        IconButton::new(&CLOCK)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .expanded(state.timing_panel_open)
+            .help(timing_hint)
+            .on_press(|s: &mut WorkbenchState| {
+                s.timing_panel_open = !s.timing_panel_open;
+            })
+            .build(k)
+    } else {
+        Button::new("用时分析")
+            .icon(&CLOCK)
+            .variant(if state.timing_panel_open {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Neutral
+            })
+            .control_size(ControlSize::Regular)
+            .help(timing_hint)
+            .on_press(|s: &mut WorkbenchState| {
+                s.timing_panel_open = !s.timing_panel_open;
+            })
+            .build(k)
+    }
+    .key("timing-toggle");
+
     let inspector_btn = IconButton::new(&shell::INSPECTOR)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
@@ -503,6 +539,7 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .trailing(run_btn)
         .trailing(export_archive)
         .trailing(export_dir)
+        .trailing(timing_btn)
         .trailing(inspector_btn)
 }
 
@@ -1592,25 +1629,15 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
             .child(text(format!("{pct}%")).font(k.ty.mono).color(c.text_muted));
     }
     if !transfer_active && let Some(elapsed_label) = state.pipeline_timer.formatted_label() {
-        let chevron = if state.timing_panel_open { &oc::CHEVRON_DOWN } else { &oc::CHEVRON_RIGHT };
         status_right = status_right.child(
             row()
-                .key("timing-toggle")
-                .role("button")
-                .label("展开或收起端到端耗时分析")
-                .focusable(true)
+                .key("timing-elapsed")
                 .h(22.0)
-                .px(6.0)
-                .radius(k.radius.sm)
+                .px(4.0)
                 .center_y()
                 .gap(4.0)
-                .hover_fill(c.hover)
-                .on_press(|s: &mut WorkbenchState| {
-                    s.timing_panel_open = !s.timing_panel_open;
-                })
                 .child(icon(&CLOCK, 13.0).color(c.icon_muted).a11y_hidden())
-                .child(text(elapsed_label).font(k.ty.mono).color(c.text_muted))
-                .child(icon(chevron, 12.0).color(c.icon_faint).a11y_hidden()),
+                .child(text(elapsed_label).font(k.ty.mono).color(c.text_muted)),
         );
     }
     if !state.compact_toolbar {
@@ -1773,7 +1800,16 @@ fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
     if let Some(wall) = wall {
         header = header.child(text(format!("端到端 {}", fmt_dur(wall))).font(k.ty.mono).color(c.text_base));
     }
-    header = header.child(text("点击“用时”标签收起").font(k.ty.caption()).color(c.text_faint));
+    header = header.child(
+        Button::new("关闭")
+            .icon(&oc::CLOSE)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("关闭耗时分析面板并回到画布")
+            .on_press(|s: &mut WorkbenchState| s.timing_panel_open = false)
+            .build(k)
+            .key("timing-close"),
+    );
 
     let mut stage_totals = col().key("timing-stage-totals").w_full().gap(4.0);
     for (i, stage) in SingleStage::ALL.into_iter().enumerate() {

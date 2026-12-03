@@ -442,11 +442,14 @@ pub enum TranslationBackend {
     },
 }
 
+/// Default filename for the optional local translation GGUF model under `models_dir`.
+pub const DEFAULT_TRANSLATION_MODEL_FILENAME: &str = "Hy-MT3-1.8B-Q8_0.gguf";
+
 impl Default for TranslationBackend {
     fn default() -> Self {
         Self::LocalHyMt3 {
             server_url: "http://127.0.0.1:8089/v1".to_string(),
-            model_path: resolve_default_models_dir().join("Hy-MT3-1.8B-Q8_0.gguf"),
+            model_path: resolve_default_models_dir().join(DEFAULT_TRANSLATION_MODEL_FILENAME),
             llama_server_path: None,
             temperature: 0.7,
             top_p: 0.6,

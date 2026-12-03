@@ -1,5 +1,6 @@
 //! Runtime and model dependency inspection, multi-source resumable downloading, and archive extraction.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Seek;
@@ -17,11 +18,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use serde::Deserialize;
+use serde::Serialize;
 use tokio::task::JoinSet;
 use zip::ZipArchive;
 
 use crate::VisionError;
-use crate::runtime::ModelPaths;
 
 /// Hardware acceleration flavor for ONNX Runtime and `llama-server`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +106,27 @@ pub enum DependencyId {
     OcrVlmMmproj,
     LamaInpaint,
     HyMt3Translate,
+}
+
+impl DependencyId {
+    #[must_use]
+    const fn manifest_key(self) -> &'static str {
+        match self {
+            Self::CudaRuntime => "cuda_runtime",
+            Self::Cudnn9 => "cudnn9",
+            Self::OrtCuda => "ort_cuda",
+            Self::LlamaCuda => "llama_cuda",
+            Self::OrtDirectMl => "ort_directml",
+            Self::LlamaVulkan => "llama_vulkan",
+            Self::BubbleDet => "bubble_det",
+            Self::BubbleSeg => "bubble_seg",
+            Self::PpocrDet => "ppocr_det",
+            Self::OcrVlmModel => "ocr_vlm_model",
+            Self::OcrVlmMmproj => "ocr_vlm_mmproj",
+            Self::LamaInpaint => "lama_inpaint",
+            Self::HyMt3Translate => "hy_mt3_translate",
+        }
+    }
 }
 
 /// Lifecycle state of one dependency item.
@@ -374,12 +397,191 @@ const HF_MODEL_SPECS: [HfModelSpec; 7] = [
         id: DependencyId::HyMt3Translate,
         name: "本地翻译模型 (Hy-MT3-1.8B)",
         description: "离线日译中大模型（若仅使用远程 OpenAI 接口可跳过）",
-        rel_path: "Hy-MT3-1.8B-Q8_0.gguf",
+        rel_path: manga_core::DEFAULT_TRANSLATION_MODEL_FILENAME,
         url: "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf",
         expected_bytes: 1_908_528_448,
         optional: true,
     },
 ];
+
+const DEPS_MANIFEST_FILE: &str = ".ranga-deps-manifest.json";
+
+/// Legacy v0.1.0 local translation filenames recognized when migrating installs without a manifest.
+const KNOWN_LEGACY_TRANSLATION_MODELS: &[&str] = &["Hy-MT3-1.8B-Q8_0.gguf"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DepsManifest {
+    #[serde(default)]
+    entries: BTreeMap<String, ManifestEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ManifestEntry {
+    stamp: String,
+    #[serde(default)]
+    rel_paths: Vec<String>,
+}
+
+impl DepsManifest {
+    fn load(models_dir: &Path) -> Self {
+        let path = models_dir.join(DEPS_MANIFEST_FILE);
+        std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, models_dir: &Path) -> Result<(), VisionError> {
+        let path = models_dir.join(DEPS_MANIFEST_FILE);
+        let tmp = append_suffix(&path, ".tmp");
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|err| VisionError::Download(format!("Serialize deps manifest: {err}")))?;
+        std::fs::write(&tmp, bytes).map_err(|source| VisionError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        if path.exists() {
+            drop(std::fs::remove_file(&path));
+        }
+        std::fs::rename(&tmp, &path).map_err(|source| VisionError::Io { path, source })?;
+        Ok(())
+    }
+}
+
+fn hf_spec_stamp(spec: &HfModelSpec) -> String {
+    format!("{}|{}|{}", spec.rel_path, spec.url, spec.expected_bytes)
+}
+
+fn wheel_group_stamp(specs: &[WheelSpec]) -> String {
+    specs
+        .iter()
+        .map(|w| format!("{}|{}", w.filename, w.expected_bytes))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+const fn legacy_v010_runtime_stamp(id: DependencyId) -> Option<&'static str> {
+    match id {
+        DependencyId::CudaRuntime => Some(
+            "nvidia_cuda_runtime_cu12-12.9.79-py3-none-win_amd64.whl|3591604;\
+             nvidia_cublas_cu12-12.9.2.10-py3-none-win_amd64.whl|553162896;\
+             nvidia_cufft_cu12-11.4.1.4-py3-none-win_amd64.whl|200067309;\
+             nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl|76408187",
+        ),
+        DependencyId::Cudnn9 => Some("nvidia_cudnn_cu12-9.23.2.1-py3-none-win_amd64.whl|689997647"),
+        DependencyId::OrtCuda => Some("onnxruntime_gpu-1.26.0-cp311-cp311-win_amd64.whl|226539455"),
+        DependencyId::LlamaCuda => Some("llama-b12843-bin-win-cuda-12.4-x64.zip|371649992"),
+        DependencyId::OrtDirectMl => Some("onnxruntime_directml-1.24.4-cp311-cp311-win_amd64.whl|25106000"),
+        DependencyId::LlamaVulkan => Some("llama-b12843-bin-win-vulkan-x64.zip|39399534"),
+        _ => None,
+    }
+}
+
+fn runtime_specs_for(id: DependencyId) -> Option<&'static [WheelSpec]> {
+    match id {
+        DependencyId::CudaRuntime => Some(&CUDA_RUNTIME_WHEELS),
+        DependencyId::Cudnn9 => Some(std::slice::from_ref(&CUDNN_WHEEL)),
+        DependencyId::OrtCuda => Some(std::slice::from_ref(&ORT_CUDA_WHEEL)),
+        DependencyId::LlamaCuda => Some(std::slice::from_ref(&LLAMA_CUDA_ZIP)),
+        DependencyId::OrtDirectMl => Some(std::slice::from_ref(&ORT_DML_WHEEL)),
+        DependencyId::LlamaVulkan => Some(std::slice::from_ref(&LLAMA_VULKAN_ZIP)),
+        _ => None,
+    }
+}
+
+fn is_hf_model_ready_with_manifest(
+    models_dir: &Path,
+    spec: &HfModelSpec,
+    manifest: &DepsManifest,
+) -> bool {
+    let dest = models_dir.join(spec.rel_path);
+    if !dest.is_file() || file_len(&dest) != spec.expected_bytes {
+        return false;
+    }
+    match manifest.entries.get(spec.id.manifest_key()) {
+        Some(entry) => entry.stamp == hf_spec_stamp(spec),
+        None => true,
+    }
+}
+
+fn is_runtime_group_ready_with_manifest(
+    id: DependencyId,
+    files_ok: bool,
+    manifest: &DepsManifest,
+) -> bool {
+    if !files_ok {
+        return false;
+    }
+    let Some(specs) = runtime_specs_for(id) else {
+        return false;
+    };
+    let current = wheel_group_stamp(specs);
+    match manifest.entries.get(id.manifest_key()) {
+        Some(entry) => entry.stamp == current,
+        None => legacy_v010_runtime_stamp(id).is_some_and(|legacy| legacy == current),
+    }
+}
+
+fn has_translation_history(models_dir: &Path, manifest: &DepsManifest) -> bool {
+    if manifest
+        .entries
+        .contains_key(DependencyId::HyMt3Translate.manifest_key())
+    {
+        return true;
+    }
+    if HF_MODEL_SPECS
+        .iter()
+        .find(|s| s.id == DependencyId::HyMt3Translate)
+        .is_some_and(|s| models_dir.join(s.rel_path).is_file())
+    {
+        return true;
+    }
+    KNOWN_LEGACY_TRANSLATION_MODELS
+        .iter()
+        .any(|name| models_dir.join(name).is_file())
+}
+
+/// Returns the relative filename under `models_dir` for any managed HuggingFace model.
+#[must_use]
+pub fn model_rel_path(id: DependencyId) -> &'static str {
+    HF_MODEL_SPECS
+        .iter()
+        .find(|s| s.id == id)
+        .map_or("", |s| s.rel_path)
+}
+
+/// Returns the relative filename of the default local translation model under `models_dir`.
+#[must_use]
+pub fn translation_model_rel_path() -> &'static str {
+    model_rel_path(DependencyId::HyMt3Translate)
+}
+
+/// Ensures one managed HuggingFace model exists and matches the expected size and manifest stamp.
+pub fn ensure_hf_model(
+    id: DependencyId,
+    models_dir: &Path,
+    hf_policy: HfSourcePolicy,
+    proxy_url: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(), VisionError> {
+    let spec = HF_MODEL_SPECS
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| VisionError::Download("Unknown model id".to_string()))?;
+    let mut manifest = DepsManifest::load(models_dir);
+    if is_hf_model_ready_with_manifest(models_dir, spec, &manifest) {
+        return Ok(());
+    }
+    install_hf_model(
+        spec,
+        models_dir,
+        &mut manifest,
+        hf_policy,
+        proxy_url,
+        cancel,
+        &mut |_| {},
+    )
+}
 
 /// Probes Windows system DLLs to detect GPU driver and VC++ runtime presence.
 #[must_use]
@@ -404,39 +606,87 @@ pub fn detect_system_gpu() -> SystemGpuInfo {
     }
 }
 
-/// Checks if a complete runtime + inference binary pair already exists under `models_dir`.
-#[must_use]
-pub fn has_any_ready_runtime(models_dir: &Path) -> Option<RuntimeFlavor> {
-    if is_cuda_runtime_ready(models_dir)
-        && is_cudnn9_ready(models_dir)
-        && is_ort_cuda_ready(models_dir)
-        && is_llama_cuda_ready(models_dir)
-    {
+fn has_any_ready_runtime_with_manifest(
+    models_dir: &Path,
+    manifest: &DepsManifest,
+) -> Option<RuntimeFlavor> {
+    if is_runtime_group_ready_with_manifest(
+        DependencyId::CudaRuntime,
+        is_cuda_runtime_ready(models_dir),
+        manifest,
+    ) && is_runtime_group_ready_with_manifest(
+        DependencyId::Cudnn9,
+        is_cudnn9_ready(models_dir),
+        manifest,
+    ) && is_runtime_group_ready_with_manifest(
+        DependencyId::OrtCuda,
+        is_ort_cuda_ready(models_dir),
+        manifest,
+    ) && is_runtime_group_ready_with_manifest(
+        DependencyId::LlamaCuda,
+        is_llama_cuda_ready(models_dir),
+        manifest,
+    ) {
         return Some(RuntimeFlavor::Cuda);
     }
-    if is_ort_directml_ready(models_dir) && is_llama_vulkan_ready(models_dir) {
+    if is_runtime_group_ready_with_manifest(
+        DependencyId::OrtDirectMl,
+        is_ort_directml_ready(models_dir),
+        manifest,
+    ) && is_runtime_group_ready_with_manifest(
+        DependencyId::LlamaVulkan,
+        is_llama_vulkan_ready(models_dir),
+        manifest,
+    ) {
         return Some(RuntimeFlavor::DirectMlVulkan);
     }
     None
 }
 
-/// Returns `true` when any required runtime framework or vision/OCR model is missing.
+/// Checks if a complete up-to-date runtime + inference binary pair already exists under `models_dir`.
+#[must_use]
+pub fn has_any_ready_runtime(models_dir: &Path) -> Option<RuntimeFlavor> {
+    let manifest = DepsManifest::load(models_dir);
+    has_any_ready_runtime_with_manifest(models_dir, &manifest)
+}
+
+/// Returns `true` when any required runtime/vision model is missing or outdated, or when a
+/// previously downloaded local translation model became outdated.
 #[must_use]
 pub fn needs_initial_setup(models_dir: &Path) -> bool {
-    if has_any_ready_runtime(models_dir).is_none() {
+    let manifest = DepsManifest::load(models_dir);
+    if has_any_ready_runtime_with_manifest(models_dir, &manifest).is_none() {
         return true;
     }
-    let paths = ModelPaths::under(models_dir);
-    ![
-        &paths.bubble_det,
-        &paths.bubble_seg,
-        &paths.ppocr_det,
-        &paths.ocr_vlm_model,
-        &paths.ocr_vlm_mmproj,
-        &paths.lama_inpaint,
-    ]
-    .into_iter()
-    .all(|p| p.is_file())
+    for spec in &HF_MODEL_SPECS {
+        if !spec.optional {
+            if !is_hf_model_ready_with_manifest(models_dir, spec, &manifest) {
+                return true;
+            }
+        } else if has_translation_history(models_dir, &manifest)
+            && !is_hf_model_ready_with_manifest(models_dir, spec, &manifest)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Chooses the default state of the "download local translation model" checkbox when setup opens.
+/// Preserves opt-out for existing installs that previously skipped local translation.
+#[must_use]
+pub fn should_default_include_translation(models_dir: &Path) -> bool {
+    let manifest = DepsManifest::load(models_dir);
+    if has_translation_history(models_dir, &manifest) {
+        return true;
+    }
+    let has_existing_vision_or_runtime = has_any_ready_runtime_with_manifest(models_dir, &manifest).is_some()
+        || !manifest.entries.is_empty()
+        || HF_MODEL_SPECS
+            .iter()
+            .filter(|s| !s.optional)
+            .any(|s| models_dir.join(s.rel_path).is_file());
+    !has_existing_vision_or_runtime
 }
 
 /// Inspects `models_dir` and returns the full dependency checklist for `flavor_override`.
@@ -446,9 +696,10 @@ pub fn inspect_dependencies(
     flavor_override: Option<RuntimeFlavor>,
     include_translation: bool,
 ) -> DependencyReport {
+    let manifest = DepsManifest::load(models_dir);
     let gpu = detect_system_gpu();
     let recommended_flavor = flavor_override.unwrap_or_else(|| {
-        if let Some(ready) = has_any_ready_runtime(models_dir) {
+        if let Some(ready) = has_any_ready_runtime_with_manifest(models_dir, &manifest) {
             ready
         } else if gpu.has_nvidia_cuda_driver {
             RuntimeFlavor::Cuda
@@ -468,7 +719,11 @@ pub fn inspect_dependencies(
                 "models/runtime/cuda",
                 false,
                 CUDA_RUNTIME_WHEELS.iter().map(|w| w.expected_bytes).sum(),
-                is_cuda_runtime_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::CudaRuntime,
+                    is_cuda_runtime_ready(models_dir),
+                    &manifest,
+                ),
             ));
             items.push(make_item(
                 DependencyId::Cudnn9,
@@ -478,7 +733,11 @@ pub fn inspect_dependencies(
                 "models/runtime/cuda",
                 false,
                 CUDNN_WHEEL.expected_bytes,
-                is_cudnn9_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::Cudnn9,
+                    is_cudnn9_ready(models_dir),
+                    &manifest,
+                ),
             ));
             items.push(make_item(
                 DependencyId::OrtCuda,
@@ -488,7 +747,11 @@ pub fn inspect_dependencies(
                 "models/runtime/cuda",
                 false,
                 ORT_CUDA_WHEEL.expected_bytes,
-                is_ort_cuda_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::OrtCuda,
+                    is_ort_cuda_ready(models_dir),
+                    &manifest,
+                ),
             ));
             items.push(make_item(
                 DependencyId::LlamaCuda,
@@ -498,7 +761,11 @@ pub fn inspect_dependencies(
                 "models/llama-cuda",
                 false,
                 LLAMA_CUDA_ZIP.expected_bytes,
-                is_llama_cuda_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::LlamaCuda,
+                    is_llama_cuda_ready(models_dir),
+                    &manifest,
+                ),
             ));
         }
         RuntimeFlavor::DirectMlVulkan => {
@@ -510,7 +777,11 @@ pub fn inspect_dependencies(
                 "models/runtime",
                 false,
                 ORT_DML_WHEEL.expected_bytes,
-                is_ort_directml_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::OrtDirectMl,
+                    is_ort_directml_ready(models_dir),
+                    &manifest,
+                ),
             ));
             items.push(make_item(
                 DependencyId::LlamaVulkan,
@@ -520,14 +791,18 @@ pub fn inspect_dependencies(
                 "models/llama",
                 false,
                 LLAMA_VULKAN_ZIP.expected_bytes,
-                is_llama_vulkan_ready(models_dir),
+                is_runtime_group_ready_with_manifest(
+                    DependencyId::LlamaVulkan,
+                    is_llama_vulkan_ready(models_dir),
+                    &manifest,
+                ),
             ));
         }
     }
 
     for spec in &HF_MODEL_SPECS {
         let dest = models_dir.join(spec.rel_path);
-        let ready = dest.is_file() && file_len(&dest) > 0;
+        let ready = is_hf_model_ready_with_manifest(models_dir, spec, &manifest);
         let status = if ready {
             DepItemStatus::Present
         } else if spec.optional && !include_translation {
@@ -622,6 +897,7 @@ where
         source,
     })?;
 
+    let mut manifest = DepsManifest::load(models_dir);
     let report = inspect_dependencies(models_dir, Some(flavor), include_translation);
     let mut first_err: Option<VisionError> = None;
 
@@ -630,6 +906,11 @@ where
             return Err(VisionError::Cancelled);
         }
         if item.status.is_satisfied() {
+            if matches!(item.status, DepItemStatus::Present)
+                && !manifest.entries.contains_key(item.id.manifest_key())
+            {
+                record_satisfied_manifest_entry(&mut manifest, item.id);
+            }
             continue;
         }
         let res = match item.id {
@@ -638,6 +919,7 @@ where
                 &CUDA_RUNTIME_WHEELS,
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -647,6 +929,7 @@ where
                 &[CUDNN_WHEEL],
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -656,6 +939,7 @@ where
                 &[ORT_CUDA_WHEEL],
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -665,6 +949,7 @@ where
                 &[LLAMA_CUDA_ZIP],
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -674,6 +959,7 @@ where
                 &[ORT_DML_WHEEL],
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -683,6 +969,7 @@ where
                 &[LLAMA_VULKAN_ZIP],
                 models_dir,
                 &cache_dir,
+                &mut manifest,
                 proxy_url,
                 cancel,
                 &mut on_progress,
@@ -701,6 +988,7 @@ where
                 install_hf_model(
                     spec,
                     models_dir,
+                    &mut manifest,
                     hf_policy,
                     proxy_url,
                     cancel,
@@ -729,6 +1017,9 @@ where
 
     if flavor == RuntimeFlavor::Cuda {
         drop(link_shared_cuda_dlls(models_dir));
+    }
+    if !manifest.entries.is_empty() {
+        drop(manifest.save(models_dir));
     }
     if cache_dir.is_dir() && std::fs::read_dir(&cache_dir).is_ok_and(|mut d| d.next().is_none()) {
         drop(std::fs::remove_dir(&cache_dir));
@@ -774,9 +1065,30 @@ pub fn download_hf_file(
     Err(VisionError::Download(errors.join(" | ")))
 }
 
+fn record_satisfied_manifest_entry(manifest: &mut DepsManifest, id: DependencyId) {
+    if let Some(specs) = runtime_specs_for(id) {
+        manifest.entries.insert(
+            id.manifest_key().to_string(),
+            ManifestEntry {
+                stamp: wheel_group_stamp(specs),
+                rel_paths: Vec::new(),
+            },
+        );
+    } else if let Some(spec) = HF_MODEL_SPECS.iter().find(|s| s.id == id) {
+        manifest.entries.insert(
+            id.manifest_key().to_string(),
+            ManifestEntry {
+                stamp: hf_spec_stamp(spec),
+                rel_paths: vec![spec.rel_path.to_string()],
+            },
+        );
+    }
+}
+
 fn install_hf_model<F>(
     spec: &HfModelSpec,
     models_dir: &Path,
+    manifest: &mut DepsManifest,
     hf_policy: HfSourcePolicy,
     proxy_url: Option<&str>,
     cancel: &AtomicBool,
@@ -805,6 +1117,29 @@ where
         },
     )?;
 
+    if let Some(prev) = manifest.entries.get(spec.id.manifest_key()) {
+        for old_rel in &prev.rel_paths {
+            if old_rel != spec.rel_path {
+                drop(std::fs::remove_file(models_dir.join(old_rel)));
+            }
+        }
+    } else if spec.id == DependencyId::HyMt3Translate {
+        for &legacy_rel in KNOWN_LEGACY_TRANSLATION_MODELS {
+            if legacy_rel != spec.rel_path {
+                drop(std::fs::remove_file(models_dir.join(legacy_rel)));
+            }
+        }
+    }
+
+    manifest.entries.insert(
+        spec.id.manifest_key().to_string(),
+        ManifestEntry {
+            stamp: hf_spec_stamp(spec),
+            rel_paths: vec![spec.rel_path.to_string()],
+        },
+    );
+    manifest.save(models_dir)?;
+
     on_progress(DepProgressEvent {
         id: spec.id,
         status: DepItemStatus::Done,
@@ -816,11 +1151,13 @@ where
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_wheel_group<F>(
     id: DependencyId,
     specs: &[WheelSpec],
     models_dir: &Path,
     cache_dir: &Path,
+    manifest: &mut DepsManifest,
     proxy_url: Option<&str>,
     cancel: &AtomicBool,
     on_progress: &mut F,
@@ -830,6 +1167,7 @@ where
 {
     let group_total: u64 = specs.iter().map(|s| s.expected_bytes).sum();
     let mut completed_prefix: u64 = 0;
+    let mut cleaned_llama_dir = false;
 
     for spec in specs {
         if cancel.load(Ordering::Relaxed) {
@@ -886,6 +1224,15 @@ where
             active_source: Some(format!("解压 {}", spec.filename)),
         });
 
+        if !cleaned_llama_dir
+            && matches!(
+                spec.kind,
+                ArchiveExtractKind::LlamaCudaZip | ArchiveExtractKind::LlamaVulkanZip
+            )
+        {
+            clean_stale_llama_binaries(spec.kind, models_dir);
+            cleaned_llama_dir = true;
+        }
         extract_archive(spec.kind, spec.filename, &archive_path, models_dir)?;
         drop(std::fs::remove_file(&archive_path));
     }
@@ -893,6 +1240,15 @@ where
     if matches!(id, DependencyId::CudaRuntime | DependencyId::LlamaCuda) {
         link_shared_cuda_dlls(models_dir)?;
     }
+
+    manifest.entries.insert(
+        id.manifest_key().to_string(),
+        ManifestEntry {
+            stamp: wheel_group_stamp(specs),
+            rel_paths: Vec::new(),
+        },
+    );
+    manifest.save(models_dir)?;
 
     on_progress(DepProgressEvent {
         id,
@@ -1933,6 +2289,26 @@ fn extract_archive(
     Ok(())
 }
 
+fn clean_stale_llama_binaries(kind: ArchiveExtractKind, models_dir: &Path) {
+    let dir = match kind {
+        ArchiveExtractKind::LlamaCudaZip => models_dir.join("llama-cuda"),
+        ArchiveExtractKind::LlamaVulkanZip => models_dir.join("llama"),
+        _ => return,
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && (name.ends_with(".dll") || name.ends_with(".exe") || name.starts_with("LICENSE"))
+        {
+            drop(std::fs::remove_file(&path));
+        }
+    }
+}
+
 fn link_shared_cuda_dlls(models_dir: &Path) -> Result<(), VisionError> {
     let cuda_dir = models_dir.join("runtime").join("cuda");
     let llama_dir = models_dir.join("llama-cuda");
@@ -1942,7 +2318,16 @@ fn link_shared_cuda_dlls(models_dir: &Path) -> Result<(), VisionError> {
     for name in ["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"] {
         let src = cuda_dir.join(name);
         let dst = llama_dir.join(name);
-        if src.is_file() && !dst.is_file() && std::fs::hard_link(&src, &dst).is_err() {
+        if !src.is_file() {
+            continue;
+        }
+        if dst.is_file() && file_len(&dst) == file_len(&src) {
+            continue;
+        }
+        if dst.exists() {
+            drop(std::fs::remove_file(&dst));
+        }
+        if std::fs::hard_link(&src, &dst).is_err() {
             std::fs::copy(&src, &dst).map_err(|source| VisionError::Io { path: dst, source })?;
         }
     }

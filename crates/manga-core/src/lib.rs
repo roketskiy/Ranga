@@ -17,6 +17,7 @@ pub use archive::sanitize_filename_component;
 pub use error::CoreError;
 pub use model::BubbleKind;
 pub use model::BubbleRegion;
+pub use model::DEFAULT_TRANSLATION_MODEL_FILENAME;
 pub use model::GlossaryEntry;
 pub use model::InpaintMode;
 pub use model::PageDocument;
