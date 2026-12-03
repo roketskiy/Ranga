@@ -35,6 +35,7 @@ fn main() {
         ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
+        poll: Some(WorkbenchState::poll),
         on_key: Some(views::on_key),
         ..AppSpec::new("Ranga · 日漫自动翻译工作台", (1400.0, 900.0), WorkbenchState::default, views::build_view)
     };

@@ -5,6 +5,7 @@
 pub mod archive;
 pub mod error;
 pub mod model;
+pub mod settings;
 
 pub use archive::ArchiveFormat;
 pub use archive::ImportProgress;
@@ -33,3 +34,8 @@ pub use model::is_non_dialogue_text;
 pub use model::resolve_default_models_dir;
 pub use model::resolve_path_from_root;
 pub use model::resolve_project_root;
+pub use settings::AccelerationChoice;
+pub use settings::AppSettings;
+pub use settings::EngineChoice;
+pub use settings::HfMirrorChoice;
+pub use settings::resolve_user_settings_path;

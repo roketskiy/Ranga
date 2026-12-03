@@ -8,8 +8,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use manga_core::AccelerationChoice;
+use manga_core::AppSettings;
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
+use manga_core::EngineChoice;
+use manga_core::HfMirrorChoice;
 use manga_core::PageDocument;
 use manga_core::PageStage;
 use manga_core::PipelineConfig;
@@ -27,7 +31,14 @@ use manga_vision::deps::RuntimeFlavor;
 use rune::AppHandle;
 use rune::Pixels;
 use rune::TextEdit;
+use rune::Tx;
+use rune_kit::ToastEffect;
+use rune_kit::ToastEvent;
+use rune_kit::ToastStack;
 use rune_kit::shell::PaneState;
+
+const SETTINGS_TOAST_KEY: &str = "settings-change";
+const SETTINGS_TOAST_SECS: f64 = 2.0;
 
 type RgbaBuffer = (u32, u32, Vec<u8>);
 
@@ -112,6 +123,86 @@ impl SettingsCategory {
             Self::General => "常规",
         }
     }
+}
+
+/// Identifies a single user-configurable setting for change descriptions and undo grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingField {
+    EngineKind,
+    LocalModelPath,
+    RemoteBaseUrl,
+    RemoteApiKey,
+    RemoteModel,
+    ProxyUrl,
+    BubbleThresh,
+    TextThresh,
+    FontScale,
+    AutoCleanIntermediates,
+    SetupFlavor,
+    SetupHfPolicy,
+    SetupIncludeTranslation,
+}
+
+impl SettingField {
+    /// Human-readable Chinese setting name shown in toast notifications.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EngineKind => "翻译引擎",
+            Self::LocalModelPath => "GGUF 模型路径",
+            Self::RemoteBaseUrl => "Base URL",
+            Self::RemoteApiKey => "API Key",
+            Self::RemoteModel => "模型",
+            Self::ProxyUrl => "代理地址",
+            Self::BubbleThresh => "气泡阈值",
+            Self::TextThresh => "文字阈值",
+            Self::FontScale => "字号倍率",
+            Self::AutoCleanIntermediates => "自动清理中间产物",
+            Self::SetupFlavor => "加速方案",
+            Self::SetupHfPolicy => "HuggingFace 下载源",
+            Self::SetupIncludeTranslation => "下载本地翻译模型",
+        }
+    }
+}
+
+/// Complete snapshot of UI setting inputs and persisted values used for undo restoration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsSnapshot {
+    pub engine_kind: EngineKind,
+    pub local_model_path: String,
+    pub remote_base_url: String,
+    pub remote_api_key: String,
+    pub remote_model: String,
+    pub proxy_url: String,
+    pub bubble_thresh_text: String,
+    pub text_thresh_text: String,
+    pub font_scale_text: String,
+    pub bubble_score_thresh: f32,
+    pub text_det_thresh: f32,
+    pub default_font_scale: f32,
+    pub auto_clean_intermediates: bool,
+    pub setup_flavor: RuntimeFlavor,
+    pub setup_hf_policy: HfSourcePolicy,
+    pub setup_include_translation: bool,
+}
+
+/// Visual tone for settings toast notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsToastKind {
+    Saved,
+    InvalidInput,
+    SaveError,
+    Undone,
+}
+
+/// Payload carried by each toast in `WorkbenchState::settings_toast`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsToastPayload {
+    pub kind: SettingsToastKind,
+    pub title: String,
+    pub description: String,
+    pub field: SettingField,
+    pub undo_snapshot: Option<SettingsSnapshot>,
 }
 
 /// Editable fields for the currently selected page's bubbles.
@@ -258,6 +349,12 @@ pub struct WorkbenchState {
     pub bubble_thresh_input: TextEdit,
     pub text_thresh_input: TextEdit,
     pub font_scale_input: TextEdit,
+    pub bubble_thresh_invalid: bool,
+    pub text_thresh_invalid: bool,
+    pub font_scale_invalid: bool,
+    pub settings_path: PathBuf,
+    pub last_persisted_settings: SettingsSnapshot,
+    pub settings_toast: ToastStack<SettingsToastPayload>,
 
     // Per-bubble editable Chinese translation buffers for `selected_page`.
     pub bubble_edits: Vec<BubbleEditEntry>,
@@ -311,26 +408,77 @@ impl WorkbenchState {
     /// Creates an initial workbench state wired to an optional `AppHandle`.
     #[must_use]
     pub fn new(handle: Option<AppHandle<WorkbenchState>>) -> Self {
-        let config = PipelineConfig::default();
-        let auto_clean = config.auto_clean_intermediates;
-        let proxy_text = config.proxy_url.clone().unwrap_or_default();
-        let bubble_thresh_str = format!("{:.2}", config.bubble_score_thresh);
-        let text_thresh_str = format!("{:.2}", config.text_det_thresh);
-        let font_scale_str = format!("{:.2}", config.default_font_scale);
-        let local_model = match &config.backend {
-            TranslationBackend::LocalHyMt3 { model_path, .. } => model_path.display().to_string(),
-            TranslationBackend::RemoteOpenAi { .. } => {
-                format!("models/{}", manga_vision::deps::translation_model_rel_path())
+        let settings_path = manga_core::resolve_user_settings_path();
+        let mut settings_load_error: Option<String> = None;
+        let loaded_settings = if handle.is_some() {
+            match AppSettings::load_from_file(&settings_path) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => AppSettings::default(),
+                Err(err) => {
+                    settings_load_error = Some(err.to_string());
+                    AppSettings::default()
+                }
             }
+        } else {
+            AppSettings::default()
         };
-        let setup_include_translation =
-            manga_vision::deps::should_default_include_translation(&config.models_dir);
+
+        let mut config = PipelineConfig::default();
+        let auto_clean = loaded_settings.auto_clean_intermediates;
+        config.auto_clean_intermediates = auto_clean;
+        config.proxy_url = loaded_settings.proxy_url.clone();
+        config.bubble_score_thresh = loaded_settings.bubble_score_thresh;
+        config.text_det_thresh = loaded_settings.text_det_thresh;
+        config.default_font_scale = loaded_settings.default_font_scale;
+
+        let engine_kind = match loaded_settings.engine {
+            EngineChoice::LocalHyMt3 => EngineKind::LocalHyMt3,
+            EngineChoice::RemoteOpenAi => EngineKind::RemoteOpenAi,
+        };
+        let local_model = if loaded_settings.local_model_path.trim().is_empty() {
+            format!("models/{}", manga_vision::deps::translation_model_rel_path())
+        } else {
+            loaded_settings.local_model_path.clone()
+        };
+        let remote_api_key_str = if loaded_settings.remote_api_key.is_empty() {
+            std::env::var("RANGA_OPENAI_API_KEY").unwrap_or_default()
+        } else {
+            loaded_settings.remote_api_key.clone()
+        };
+        config.backend = match engine_kind {
+            EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
+                server_url: "http://127.0.0.1:8089/v1".to_string(),
+                model_path: manga_core::resolve_path_from_root(Path::new(local_model.trim())),
+                llama_server_path: None,
+                temperature: 0.7,
+                top_p: 0.6,
+                top_k: 20,
+                repetition_penalty: 1.05,
+            },
+            EngineKind::RemoteOpenAi => TranslationBackend::RemoteOpenAi {
+                base_url: loaded_settings.remote_base_url.trim().to_string(),
+                api_key: remote_api_key_str.trim().to_string(),
+                model: loaded_settings.remote_model.trim().to_string(),
+                temperature: 0.7,
+            },
+        };
+
+        let proxy_text = config.proxy_url.clone().unwrap_or_default();
+        let bubble_thresh_str = format_setting_float(config.bubble_score_thresh);
+        let text_thresh_str = format_setting_float(config.text_det_thresh);
+        let font_scale_str = format_setting_float(config.default_font_scale);
+
+        let setup_include_translation = loaded_settings.setup_include_translation.unwrap_or_else(|| {
+            manga_vision::deps::should_default_include_translation(&config.models_dir)
+        });
+        let preferred_flavor = loaded_settings.setup_flavor.map(acceleration_to_flavor);
         let setup_report = manga_vision::deps::inspect_dependencies(
             &config.models_dir,
-            None,
+            preferred_flavor,
             setup_include_translation,
         );
-        let setup_flavor = setup_report.recommended_flavor;
+        let setup_flavor = preferred_flavor.unwrap_or(setup_report.recommended_flavor);
+        let setup_hf_policy = mirror_to_hf_policy(loaded_settings.setup_hf_policy);
         let setup_open = manga_vision::deps::needs_initial_setup(&config.models_dir);
         let setup_status = if setup_open {
             "检测到运行所需依赖缺失或需更新，请一键补全到程序同级 models 目录".to_string()
@@ -343,9 +491,18 @@ impl WorkbenchState {
                 "INFO",
                 "APP_START",
                 &format!(
-                    "workbench initialized (auto_clean_intermediates={auto_clean}, setup_open={setup_open})"
+                    "workbench initialized (auto_clean_intermediates={auto_clean}, setup_open={setup_open}, settings_path={})",
+                    settings_path.display()
                 ),
             );
+            if let Some(err) = &settings_load_error {
+                crate::log::append_log(
+                    &config.work_dir,
+                    "WARN",
+                    "SETTINGS_LOAD",
+                    &format!("failed to parse {}, using defaults: {err}", settings_path.display()),
+                );
+            }
         }
 
         let install_receipt =
@@ -373,6 +530,25 @@ impl WorkbenchState {
                 }
             });
         }
+
+        let initial_snapshot = SettingsSnapshot {
+            engine_kind,
+            local_model_path: local_model.clone(),
+            remote_base_url: loaded_settings.remote_base_url.clone(),
+            remote_api_key: remote_api_key_str.clone(),
+            remote_model: loaded_settings.remote_model.clone(),
+            proxy_url: proxy_text.clone(),
+            bubble_thresh_text: bubble_thresh_str.clone(),
+            text_thresh_text: text_thresh_str.clone(),
+            font_scale_text: font_scale_str.clone(),
+            bubble_score_thresh: config.bubble_score_thresh,
+            text_det_thresh: config.text_det_thresh,
+            default_font_scale: config.default_font_scale,
+            auto_clean_intermediates: auto_clean,
+            setup_flavor,
+            setup_hf_policy,
+            setup_include_translation,
+        };
 
         Self {
             handle,
@@ -404,15 +580,21 @@ impl WorkbenchState {
             drop_hover: false,
             original_pixels: Pixels::new(),
             stage_pixels: Pixels::new(),
-            engine_kind: EngineKind::LocalHyMt3,
-            remote_base_url: TextEdit::new("https://api.openai.com/v1"),
-            remote_api_key: TextEdit::new(std::env::var("RANGA_OPENAI_API_KEY").unwrap_or_default()),
-            remote_model: TextEdit::new("gpt-4o-mini"),
+            engine_kind,
+            remote_base_url: TextEdit::new(loaded_settings.remote_base_url),
+            remote_api_key: TextEdit::new(remote_api_key_str),
+            remote_model: TextEdit::new(loaded_settings.remote_model),
             local_model_path: TextEdit::new(local_model),
             proxy_url: TextEdit::new(proxy_text),
             bubble_thresh_input: TextEdit::new(bubble_thresh_str),
             text_thresh_input: TextEdit::new(text_thresh_str),
             font_scale_input: TextEdit::new(font_scale_str),
+            bubble_thresh_invalid: false,
+            text_thresh_invalid: false,
+            font_scale_invalid: false,
+            settings_path,
+            last_persisted_settings: initial_snapshot,
+            settings_toast: ToastStack::default(),
             bubble_edits: Vec::new(),
             scratch_edit: TextEdit::default(),
             sidebar_pane: PaneState::new(268.0).range(210.0, 380.0),
@@ -427,7 +609,7 @@ impl WorkbenchState {
             exiting: Arc::new(AtomicBool::new(false)),
             setup_open,
             setup_flavor,
-            setup_hf_policy: HfSourcePolicy::OfficialWithMirrorFallback,
+            setup_hf_policy,
             setup_include_translation,
             setup_flavor_menu_open: false,
             setup_hf_menu_open: false,
@@ -439,6 +621,20 @@ impl WorkbenchState {
             install_receipt,
             app_update,
         }
+    }
+
+    /// Advances toast timers on each frame/wake tick; returns true when the view needs a rebuild.
+    pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        let effects = self.settings_toast.step(ToastEvent::Tick { now: clock });
+        let mut changed = false;
+        for effect in effects {
+            match effect {
+                ToastEffect::Closed(_) => changed = true,
+                ToastEffect::WakeAt(due) => tx.wake_at(due),
+                ToastEffect::Pulse(_) => {}
+            }
+        }
+        changed
     }
 
     /// Returns whether any pipeline, translation, import, or export task is currently active.
@@ -845,9 +1041,21 @@ impl WorkbenchState {
         }
     }
 
-    /// Toggles automatic intermediate cleanup and syncs `project.config`.
-    pub fn toggle_auto_clean_intermediates(&mut self) {
+    /// Toggles automatic intermediate cleanup, syncs `project.config`, and persists user settings.
+    pub fn toggle_auto_clean_intermediates(&mut self, tx: Option<&mut Tx>) {
         self.auto_clean_intermediates = !self.auto_clean_intermediates;
+        self.apply_auto_clean_status_log();
+        if let Some(tx) = tx {
+            self.commit_setting_change(SettingField::AutoCleanIntermediates, tx);
+        } else {
+            self.apply_engine_settings();
+            if let Err(err) = self.persist_settings_if_enabled() {
+                self.status_line = format!("保存设置失败：{err}");
+            }
+        }
+    }
+
+    fn apply_auto_clean_status_log(&mut self) {
         self.project.config.auto_clean_intermediates = self.auto_clean_intermediates;
         let label = if self.auto_clean_intermediates {
             "已开启：关闭文件/停止/完成/退出时将自动清理中间产物（仅保留日志）"
@@ -1544,14 +1752,17 @@ impl WorkbenchState {
         } else {
             Some(proxy.to_string())
         };
-        if let Ok(v) = self.bubble_thresh_input.text.trim().parse::<f32>() {
-            self.project.config.bubble_score_thresh = v.clamp(0.1, 0.95);
+        if let Some(v) = parse_clamped_range(&self.bubble_thresh_input.text, 0.10, 0.95) {
+            self.project.config.bubble_score_thresh = v;
+            self.bubble_thresh_invalid = false;
         }
-        if let Ok(v) = self.text_thresh_input.text.trim().parse::<f32>() {
-            self.project.config.text_det_thresh = v.clamp(0.05, 0.90);
+        if let Some(v) = parse_clamped_range(&self.text_thresh_input.text, 0.05, 0.90) {
+            self.project.config.text_det_thresh = v;
+            self.text_thresh_invalid = false;
         }
-        if let Ok(v) = self.font_scale_input.text.trim().parse::<f32>() {
-            self.project.config.default_font_scale = v.clamp(0.4, 2.5);
+        if let Some(v) = parse_clamped_range(&self.font_scale_input.text, 0.40, 2.50) {
+            self.project.config.default_font_scale = v;
+            self.font_scale_invalid = false;
         }
         self.project.config.backend = match self.engine_kind {
             EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
@@ -1572,6 +1783,304 @@ impl WorkbenchState {
                 temperature: 0.7,
             },
         };
+    }
+
+    /// Validates, applies, and persists a UI setting change, showing a 2-second undoable toast.
+    pub fn commit_setting_change(&mut self, field: SettingField, tx: &mut Tx) {
+        let invalid_hint = self.validate_numeric_field(field);
+        if let Some(hint) = invalid_hint {
+            let undo_target = self.active_undo_baseline(field);
+            self.push_settings_toast(
+                SettingsToastPayload {
+                    kind: SettingsToastKind::InvalidInput,
+                    title: format!("{}格式暂未生效", field.label()),
+                    description: hint,
+                    field,
+                    undo_snapshot: Some(undo_target),
+                },
+                SETTINGS_TOAST_SECS,
+                tx,
+            );
+            return;
+        }
+
+        let undo_target = self.active_undo_baseline(field);
+        self.apply_engine_settings();
+        let current = self.capture_settings_snapshot();
+
+        if current == undo_target {
+            if self.last_persisted_settings != current {
+                if let Err(err) = self.persist_settings_if_enabled() {
+                    self.push_settings_toast(
+                        SettingsToastPayload {
+                            kind: SettingsToastKind::SaveError,
+                            title: "保存设置失败".to_string(),
+                            description: err,
+                            field,
+                            undo_snapshot: None,
+                        },
+                        4.0,
+                        tx,
+                    );
+                    return;
+                }
+                self.last_persisted_settings = current;
+            }
+            self.dismiss_settings_toast(tx.clock());
+            return;
+        }
+
+        if let Err(err) = self.persist_settings_if_enabled() {
+            self.push_settings_toast(
+                SettingsToastPayload {
+                    kind: SettingsToastKind::SaveError,
+                    title: "保存设置失败".to_string(),
+                    description: err,
+                    field,
+                    undo_snapshot: Some(undo_target),
+                },
+                4.0,
+                tx,
+            );
+            return;
+        }
+
+        self.last_persisted_settings = current.clone();
+        let desc = describe_setting_change(field, &undo_target, &current);
+        self.push_settings_toast(
+            SettingsToastPayload {
+                kind: SettingsToastKind::Saved,
+                title: "设置已保存".to_string(),
+                description: desc,
+                field,
+                undo_snapshot: Some(undo_target),
+            },
+            SETTINGS_TOAST_SECS,
+            tx,
+        );
+    }
+
+    /// Restores the setting snapshot recorded before the active toast change and persists it.
+    pub fn undo_settings_toast(&mut self, tx: &mut Tx) {
+        let Some(entry) = self.settings_toast.front() else {
+            return;
+        };
+        let field = entry.options.field;
+        let Some(snapshot) = entry.options.undo_snapshot.clone() else {
+            self.dismiss_settings_toast(tx.clock());
+            return;
+        };
+
+        self.restore_settings_snapshot(&snapshot);
+        if let Err(err) = self.persist_settings_if_enabled() {
+            self.push_settings_toast(
+                SettingsToastPayload {
+                    kind: SettingsToastKind::SaveError,
+                    title: "撤销保存失败".to_string(),
+                    description: err,
+                    field,
+                    undo_snapshot: None,
+                },
+                4.0,
+                tx,
+            );
+            return;
+        }
+        self.last_persisted_settings = snapshot;
+        self.push_settings_toast(
+            SettingsToastPayload {
+                kind: SettingsToastKind::Undone,
+                title: "已撤销更改".to_string(),
+                description: format!("已恢复「{}」为更改前的值", field.label()),
+                field,
+                undo_snapshot: None,
+            },
+            SETTINGS_TOAST_SECS,
+            tx,
+        );
+    }
+
+    /// Dismisses the active settings toast immediately.
+    pub fn dismiss_settings_toast(&mut self, now: f64) {
+        let _ = self.settings_toast.step(ToastEvent::Dismissed {
+            id: None,
+            now,
+        });
+    }
+
+    /// Pauses or resumes the 2-second toast auto-dismiss timer when hovering the toast region.
+    pub fn hover_settings_toast(&mut self, hovered: bool, tx: &mut Tx) {
+        let now = tx.clock();
+        let ev = if hovered {
+            ToastEvent::PointerOver { now }
+        } else {
+            ToastEvent::PointerLeft { now }
+        };
+        let effects = self.settings_toast.step(ev);
+        for effect in effects {
+            if let ToastEffect::WakeAt(due) = effect {
+                tx.wake_at(due);
+            }
+        }
+    }
+
+    fn settings_persistence_enabled(&self) -> bool {
+        self.handle.is_some() && !self.demo_mode
+    }
+
+    fn active_undo_baseline(&self, field: SettingField) -> SettingsSnapshot {
+        if let Some(front) = self.settings_toast.front()
+            && front.options.field == field
+            && let Some(baseline) = &front.options.undo_snapshot
+        {
+            return baseline.clone();
+        }
+        self.last_persisted_settings.clone()
+    }
+
+    fn push_settings_toast(&mut self, payload: SettingsToastPayload, secs: f64, tx: &mut Tx) {
+        let effects = self.settings_toast.step(ToastEvent::Shown {
+            key: SETTINGS_TOAST_KEY.to_string(),
+            options: payload,
+            secs: Some(secs),
+            now: tx.clock(),
+        });
+        for effect in effects {
+            if let ToastEffect::WakeAt(due) = effect {
+                tx.wake_at(due);
+            }
+        }
+    }
+
+    fn validate_numeric_field(&mut self, field: SettingField) -> Option<String> {
+        match field {
+            SettingField::BubbleThresh => {
+                let valid = parse_clamped_range(&self.bubble_thresh_input.text, 0.10, 0.95).is_some();
+                self.bubble_thresh_invalid = !valid;
+                if valid {
+                    None
+                } else {
+                    Some(format!(
+                        "请输入 0.10 – 0.95 之间的数值（暂沿用 {}）",
+                        format_setting_float(self.project.config.bubble_score_thresh)
+                    ))
+                }
+            }
+            SettingField::TextThresh => {
+                let valid = parse_clamped_range(&self.text_thresh_input.text, 0.05, 0.90).is_some();
+                self.text_thresh_invalid = !valid;
+                if valid {
+                    None
+                } else {
+                    Some(format!(
+                        "请输入 0.05 – 0.90 之间的数值（暂沿用 {}）",
+                        format_setting_float(self.project.config.text_det_thresh)
+                    ))
+                }
+            }
+            SettingField::FontScale => {
+                let valid = parse_clamped_range(&self.font_scale_input.text, 0.40, 2.50).is_some();
+                self.font_scale_invalid = !valid;
+                if valid {
+                    None
+                } else {
+                    Some(format!(
+                        "请输入 0.40 – 2.50 之间的数值（暂沿用 {}）",
+                        format_setting_float(self.project.config.default_font_scale)
+                    ))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn capture_settings_snapshot(&self) -> SettingsSnapshot {
+        SettingsSnapshot {
+            engine_kind: self.engine_kind,
+            local_model_path: self.local_model_path.text.clone(),
+            remote_base_url: self.remote_base_url.text.clone(),
+            remote_api_key: self.remote_api_key.text.clone(),
+            remote_model: self.remote_model.text.clone(),
+            proxy_url: self.proxy_url.text.clone(),
+            bubble_thresh_text: self.bubble_thresh_input.text.clone(),
+            text_thresh_text: self.text_thresh_input.text.clone(),
+            font_scale_text: self.font_scale_input.text.clone(),
+            bubble_score_thresh: self.project.config.bubble_score_thresh,
+            text_det_thresh: self.project.config.text_det_thresh,
+            default_font_scale: self.project.config.default_font_scale,
+            auto_clean_intermediates: self.auto_clean_intermediates,
+            setup_flavor: self.setup_flavor,
+            setup_hf_policy: self.setup_hf_policy,
+            setup_include_translation: self.setup_include_translation,
+        }
+    }
+
+    fn restore_settings_snapshot(&mut self, snap: &SettingsSnapshot) {
+        self.engine_kind = snap.engine_kind;
+        self.local_model_path = TextEdit::new(&snap.local_model_path);
+        self.remote_base_url = TextEdit::new(&snap.remote_base_url);
+        self.remote_api_key = TextEdit::new(&snap.remote_api_key);
+        self.remote_model = TextEdit::new(&snap.remote_model);
+        self.proxy_url = TextEdit::new(&snap.proxy_url);
+        self.bubble_thresh_input = TextEdit::new(&snap.bubble_thresh_text);
+        self.text_thresh_input = TextEdit::new(&snap.text_thresh_text);
+        self.font_scale_input = TextEdit::new(&snap.font_scale_text);
+        self.bubble_thresh_invalid = false;
+        self.text_thresh_invalid = false;
+        self.font_scale_invalid = false;
+        self.project.config.bubble_score_thresh = snap.bubble_score_thresh;
+        self.project.config.text_det_thresh = snap.text_det_thresh;
+        self.project.config.default_font_scale = snap.default_font_scale;
+        self.auto_clean_intermediates = snap.auto_clean_intermediates;
+        self.apply_auto_clean_status_log();
+        let setup_changed = self.setup_flavor != snap.setup_flavor
+            || self.setup_include_translation != snap.setup_include_translation;
+        self.setup_flavor = snap.setup_flavor;
+        self.setup_hf_policy = snap.setup_hf_policy;
+        self.setup_include_translation = snap.setup_include_translation;
+        self.apply_engine_settings();
+        if setup_changed && !self.setup_downloading {
+            self.refresh_dependency_report();
+        }
+    }
+
+    fn to_app_settings(&self) -> AppSettings {
+        let proxy = self.proxy_url.text.trim();
+        AppSettings {
+            version: 1,
+            engine: match self.engine_kind {
+                EngineKind::LocalHyMt3 => EngineChoice::LocalHyMt3,
+                EngineKind::RemoteOpenAi => EngineChoice::RemoteOpenAi,
+            },
+            local_model_path: self.local_model_path.text.trim().to_string(),
+            remote_base_url: self.remote_base_url.text.trim().to_string(),
+            remote_api_key: self.remote_api_key.text.trim().to_string(),
+            remote_model: self.remote_model.text.trim().to_string(),
+            proxy_url: if proxy.is_empty() {
+                None
+            } else {
+                Some(proxy.to_string())
+            },
+            bubble_score_thresh: self.project.config.bubble_score_thresh,
+            text_det_thresh: self.project.config.text_det_thresh,
+            default_font_scale: self.project.config.default_font_scale,
+            auto_clean_intermediates: self.auto_clean_intermediates,
+            setup_flavor: Some(flavor_to_acceleration(self.setup_flavor)),
+            setup_hf_policy: hf_policy_to_mirror(self.setup_hf_policy),
+            setup_include_translation: Some(self.setup_include_translation),
+        }
+    }
+
+    fn persist_settings_if_enabled(&self) -> Result<(), String> {
+        if !self.settings_persistence_enabled() {
+            return Ok(());
+        }
+        let app_settings = self.to_app_settings();
+        app_settings.save_to_file(&self.settings_path).map_err(|err| {
+            let msg = format!("写入 {} 失败：{err}", self.settings_path.display());
+            crate::log::append_log(&self.project.config.work_dir, "ERROR", "SETTINGS_SAVE_ERR", &msg);
+            msg
+        })
     }
 
     /// Records one completed stage duration for a page from a pipeline progress event.
@@ -1665,21 +2174,38 @@ impl WorkbenchState {
     }
 
     /// Switches the target acceleration flavor (CUDA 12 vs DirectML + Vulkan) on the setup screen.
-    pub fn set_setup_flavor(&mut self, flavor: RuntimeFlavor) {
+    pub fn set_setup_flavor(&mut self, flavor: RuntimeFlavor, tx: Option<&mut Tx>) {
         if self.setup_downloading {
             return;
         }
         self.setup_flavor = flavor;
         self.refresh_dependency_report();
+        if let Some(tx) = tx {
+            self.commit_setting_change(SettingField::SetupFlavor, tx);
+        }
+    }
+
+    /// Switches the HuggingFace download source policy on the setup screen and persists it.
+    pub fn set_setup_hf_policy(&mut self, policy: HfSourcePolicy, tx: Option<&mut Tx>) {
+        if self.setup_downloading {
+            return;
+        }
+        self.setup_hf_policy = policy;
+        if let Some(tx) = tx {
+            self.commit_setting_change(SettingField::SetupHfPolicy, tx);
+        }
     }
 
     /// Toggles whether the optional local translation model (`Hy-MT3-1.8B`) should be downloaded.
-    pub fn toggle_setup_translation(&mut self) {
+    pub fn toggle_setup_translation(&mut self, tx: Option<&mut Tx>) {
         if self.setup_downloading {
             return;
         }
         self.setup_include_translation = !self.setup_include_translation;
         self.refresh_dependency_report();
+        if let Some(tx) = tx {
+            self.commit_setting_change(SettingField::SetupIncludeTranslation, tx);
+        }
     }
 
     /// Downloads and stages an available release beside the install folder for atomic apply.
@@ -1756,7 +2282,7 @@ impl WorkbenchState {
     }
 
     /// Leaves the setup screen to enter the main workbench, switching to remote OpenAI if Hy-MT3 was skipped.
-    pub fn enter_workbench_from_setup(&mut self) {
+    pub fn enter_workbench_from_setup(&mut self, tx: &mut Tx) {
         if self.setup_downloading {
             return;
         }
@@ -1766,9 +2292,9 @@ impl WorkbenchState {
             .models_dir
             .join(manga_vision::deps::translation_model_rel_path())
             .is_file();
-        if !self.setup_include_translation && !local_mt_exists {
+        if !self.setup_include_translation && !local_mt_exists && self.engine_kind != EngineKind::RemoteOpenAi {
             self.engine_kind = EngineKind::RemoteOpenAi;
-            self.apply_engine_settings();
+            self.commit_setting_change(SettingField::EngineKind, tx);
             self.status_line = "已进入工作台（未下载本地翻译模型，请在“设置 -> 翻译引擎”中确认远程 OpenAI 接口）".to_string();
         }
         self.setup_open = false;
@@ -2051,5 +2577,158 @@ fn format_elapsed_parts(total_secs: u64, tenths: Option<u64>) -> String {
 fn push_image_file_to_pixels(path: &Path, pixels: &Pixels) {
     if let Some((w, h, raw)) = read_rgba_off_thread(path) {
         pixels.set(w, h, raw);
+    }
+}
+
+fn parse_clamped_range(raw: &str, min: f32, max: f32) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = trimmed.parse::<f32>().ok()?;
+    if val.is_finite() && (min..=max).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn format_setting_float(val: f32) -> String {
+    if ((val * 100.0) - (val * 100.0).round()).abs() < 1e-4 {
+        format!("{val:.2}")
+    } else {
+        format!("{val:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn acceleration_to_flavor(choice: AccelerationChoice) -> RuntimeFlavor {
+    match choice {
+        AccelerationChoice::Cuda => RuntimeFlavor::Cuda,
+        AccelerationChoice::DirectMlVulkan => RuntimeFlavor::DirectMlVulkan,
+    }
+}
+
+fn flavor_to_acceleration(flavor: RuntimeFlavor) -> AccelerationChoice {
+    match flavor {
+        RuntimeFlavor::Cuda => AccelerationChoice::Cuda,
+        RuntimeFlavor::DirectMlVulkan => AccelerationChoice::DirectMlVulkan,
+    }
+}
+
+fn mirror_to_hf_policy(choice: HfMirrorChoice) -> HfSourcePolicy {
+    match choice {
+        HfMirrorChoice::OfficialWithMirrorFallback => HfSourcePolicy::OfficialWithMirrorFallback,
+        HfMirrorChoice::PreferMirror => HfSourcePolicy::PreferMirror,
+    }
+}
+
+fn hf_policy_to_mirror(policy: HfSourcePolicy) -> HfMirrorChoice {
+    match policy {
+        HfSourcePolicy::OfficialWithMirrorFallback => HfMirrorChoice::OfficialWithMirrorFallback,
+        HfSourcePolicy::PreferMirror => HfMirrorChoice::PreferMirror,
+    }
+}
+
+fn engine_kind_label(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::LocalHyMt3 => "本地 Hy-MT3",
+        EngineKind::RemoteOpenAi => "远程 OpenAI",
+    }
+}
+
+fn compact_text_value(raw: &str, empty_label: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return empty_label.to_string();
+    }
+    const MAX_CHARS: usize = 28;
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn describe_setting_change(
+    field: SettingField,
+    before: &SettingsSnapshot,
+    after: &SettingsSnapshot,
+) -> String {
+    let label = field.label();
+    match field {
+        SettingField::EngineKind => format!(
+            "{label}：{} → {}",
+            engine_kind_label(before.engine_kind),
+            engine_kind_label(after.engine_kind)
+        ),
+        SettingField::LocalModelPath => format!(
+            "{label}：{} → {}",
+            compact_text_value(&before.local_model_path, "默认路径"),
+            compact_text_value(&after.local_model_path, "默认路径")
+        ),
+        SettingField::RemoteBaseUrl => format!(
+            "{label}：{} → {}",
+            compact_text_value(&before.remote_base_url, "空"),
+            compact_text_value(&after.remote_base_url, "空")
+        ),
+        SettingField::RemoteApiKey => {
+            if after.remote_api_key.trim().is_empty() {
+                format!("{label}：已清空")
+            } else if before.remote_api_key.trim().is_empty() {
+                format!("{label}：已设置（已安全脱敏）")
+            } else {
+                format!("{label}：已更新（已安全脱敏）")
+            }
+        }
+        SettingField::RemoteModel => format!(
+            "{label}：{} → {}",
+            compact_text_value(&before.remote_model, "空"),
+            compact_text_value(&after.remote_model, "空")
+        ),
+        SettingField::ProxyUrl => format!(
+            "{label}：{} → {}",
+            compact_text_value(&before.proxy_url, "直连（留空）"),
+            compact_text_value(&after.proxy_url, "直连（留空）")
+        ),
+        SettingField::BubbleThresh => format!(
+            "{label}：{} → {}",
+            format_setting_float(before.bubble_score_thresh),
+            format_setting_float(after.bubble_score_thresh)
+        ),
+        SettingField::TextThresh => format!(
+            "{label}：{} → {}",
+            format_setting_float(before.text_det_thresh),
+            format_setting_float(after.text_det_thresh)
+        ),
+        SettingField::FontScale => format!(
+            "{label}：{} → {}",
+            format_setting_float(before.default_font_scale),
+            format_setting_float(after.default_font_scale)
+        ),
+        SettingField::AutoCleanIntermediates => format!(
+            "{label}：{} → {}",
+            if before.auto_clean_intermediates { "开启" } else { "关闭" },
+            if after.auto_clean_intermediates { "开启" } else { "关闭" }
+        ),
+        SettingField::SetupFlavor => format!(
+            "{label}：{} → {}",
+            before.setup_flavor.label_zh(),
+            after.setup_flavor.label_zh()
+        ),
+        SettingField::SetupHfPolicy => format!(
+            "{label}：{} → {}",
+            before.setup_hf_policy.label_zh(),
+            after.setup_hf_policy.label_zh()
+        ),
+        SettingField::SetupIncludeTranslation => format!(
+            "{label}：{} → {}",
+            if before.setup_include_translation { "开启" } else { "关闭" },
+            if after.setup_include_translation { "开启" } else { "关闭" }
+        ),
     }
 }

@@ -4,6 +4,7 @@
 /artifacts/
 /.agent/
 /.agents/
+/.codegraph/
 decisions.tsv
 *.png
 *.jpg

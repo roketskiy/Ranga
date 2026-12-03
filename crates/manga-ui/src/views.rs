@@ -50,6 +50,8 @@ use rune_kit::Select;
 use rune_kit::Spinner;
 use rune_kit::Switch;
 use rune_kit::TextInput;
+use rune_kit::Toast;
+use rune_kit::ToastRegion;
 use rune_kit::shell;
 use rune_kit::shell::PaneMotion;
 use rune_kit::shell::RowStatus;
@@ -65,7 +67,9 @@ use crate::state::AppUpdateState;
 use crate::state::EngineKind;
 use crate::state::PipelineTimer;
 use crate::state::PreviewMode;
+use crate::state::SettingField;
 use crate::state::SettingsCategory;
+use crate::state::SettingsToastKind;
 use crate::state::SingleStage;
 use crate::state::WorkbenchState;
 
@@ -125,6 +129,7 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
     if state.settings_open {
         let mut menus = Vec::new();
         let settings = build_settings_screen(state, k, &mut menus);
+        append_toast_overlay(state, k, &mut menus);
         return el()
             .key("settings-root")
             .w_full()
@@ -137,6 +142,7 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
     if state.setup_open {
         let mut menus = Vec::new();
         let setup = build_setup_screen(state, k, &mut menus);
+        append_toast_overlay(state, k, &mut menus);
         return el()
             .key("setup-root")
             .w_full()
@@ -199,6 +205,8 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
 
     let border_color = if state.drop_hover { c.border_focus } else { Color::TRANSPARENT };
     let border_w = if state.drop_hover { 2.0 } else { 0.0 };
+
+    append_toast_overlay(state, k, &mut menus);
 
     el().key("workbench-root")
         .w_full()
@@ -874,10 +882,11 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
         .on_close(|s: &mut WorkbenchState| {
             s.settings_engine_menu_open = false;
         })
-        .on_choose(|s: &mut WorkbenchState, label, _| {
+        .on_choose(|s: &mut WorkbenchState, label, tx| {
             s.settings_engine_menu_open = false;
             s.engine_kind = if label == "远程 OpenAI" { EngineKind::RemoteOpenAi } else { EngineKind::LocalHyMt3 };
-            s.apply_engine_settings();
+            s.commit_setting_change(SettingField::EngineKind, tx);
+            tx.instant();
         })
         .build(k, menus);
 
@@ -893,35 +902,55 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
             k,
             "GGUF 模型路径",
             "本地 llama-server 加载的翻译模型权重文件",
-            settings_input(&state.local_model_path, "GGUF 模型路径", |s| &mut s.local_model_path)
-                .build(k)
-                .key("settings-local-model"),
+            settings_input(
+                &state.local_model_path,
+                "GGUF 模型路径",
+                SettingField::LocalModelPath,
+                |s| &mut s.local_model_path,
+            )
+            .build(k)
+            .key("settings-local-model"),
         ));
     } else {
         rows.push(settings_row(
             k,
             "Base URL",
             "远程 OpenAI 兼容接口地址",
-            settings_input(&state.remote_base_url, "Base URL", |s| &mut s.remote_base_url)
-                .build(k)
-                .key("settings-remote-url"),
+            settings_input(
+                &state.remote_base_url,
+                "Base URL",
+                SettingField::RemoteBaseUrl,
+                |s| &mut s.remote_base_url,
+            )
+            .build(k)
+            .key("settings-remote-url"),
         ));
         rows.push(settings_row(
             k,
             "API Key",
             "远程接口的访问密钥",
-            settings_input(&state.remote_api_key, "API Key", |s| &mut s.remote_api_key)
-                .secure()
-                .build(k)
-                .key("settings-remote-key"),
+            settings_input(
+                &state.remote_api_key,
+                "API Key",
+                SettingField::RemoteApiKey,
+                |s| &mut s.remote_api_key,
+            )
+            .secure()
+            .build(k)
+            .key("settings-remote-key"),
         ));
         rows.push(settings_row(
             k,
             "模型",
             "远程接口使用的模型名称",
-            settings_input(&state.remote_model, "模型", |s| &mut s.remote_model)
-                .build(k)
-                .key("settings-remote-model"),
+            settings_input(
+                &state.remote_model,
+                "模型",
+                SettingField::RemoteModel,
+                |s| &mut s.remote_model,
+            )
+            .build(k)
+            .key("settings-remote-model"),
         ));
     }
 
@@ -929,7 +958,7 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
         k,
         "代理地址",
         "模型下载与远程请求使用的 HTTP 代理，留空表示直连",
-        settings_input(&state.proxy_url, "代理地址", |s| &mut s.proxy_url)
+        settings_input(&state.proxy_url, "代理地址", SettingField::ProxyUrl, |s| &mut s.proxy_url)
             .width(Some(260.0))
             .build(k)
             .key("settings-proxy"),
@@ -943,31 +972,49 @@ fn build_threshold_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
             k,
             "气泡阈值",
             "气泡检测置信度下限，范围 0.10 – 0.95",
-            settings_input(&state.bubble_thresh_input, "气泡阈值", |s| &mut s.bubble_thresh_input)
-                .width(Some(120.0))
-                .text_style(k.ty.mono)
-                .build(k)
-                .key("settings-bubble-thresh"),
+            settings_input(
+                &state.bubble_thresh_input,
+                "气泡阈值",
+                SettingField::BubbleThresh,
+                |s| &mut s.bubble_thresh_input,
+            )
+            .width(Some(120.0))
+            .text_style(k.ty.mono)
+            .invalid(state.bubble_thresh_invalid)
+            .build(k)
+            .key("settings-bubble-thresh"),
         ),
         settings_row(
             k,
             "文字阈值",
             "文字行检测置信度下限，范围 0.05 – 0.90",
-            settings_input(&state.text_thresh_input, "文字阈值", |s| &mut s.text_thresh_input)
-                .width(Some(120.0))
-                .text_style(k.ty.mono)
-                .build(k)
-                .key("settings-text-thresh"),
+            settings_input(
+                &state.text_thresh_input,
+                "文字阈值",
+                SettingField::TextThresh,
+                |s| &mut s.text_thresh_input,
+            )
+            .width(Some(120.0))
+            .text_style(k.ty.mono)
+            .invalid(state.text_thresh_invalid)
+            .build(k)
+            .key("settings-text-thresh"),
         ),
         settings_row(
             k,
             "字号倍率",
             "嵌字渲染的默认字号缩放，范围 0.40 – 2.50",
-            settings_input(&state.font_scale_input, "字号倍率", |s| &mut s.font_scale_input)
-                .width(Some(120.0))
-                .text_style(k.ty.mono)
-                .build(k)
-                .key("settings-font-scale"),
+            settings_input(
+                &state.font_scale_input,
+                "字号倍率",
+                SettingField::FontScale,
+                |s| &mut s.font_scale_input,
+            )
+            .width(Some(120.0))
+            .text_style(k.ty.mono)
+            .invalid(state.font_scale_invalid)
+            .build(k)
+            .key("settings-font-scale"),
         ),
     ]
 }
@@ -980,7 +1027,10 @@ fn build_general_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
             "关闭文件、停止、完成或退出应用时清理临时图片，仅保留日志",
             Switch::new(state.auto_clean_intermediates)
                 .web()
-                .on_toggle(|s: &mut WorkbenchState| s.toggle_auto_clean_intermediates())
+                .on_toggle_tx(|s: &mut WorkbenchState, tx| {
+                    s.toggle_auto_clean_intermediates(Some(tx));
+                    tx.instant();
+                })
                 .build(k)
                 .label("自动清理中间产物")
                 .key("settings-auto-clean"),
@@ -1195,14 +1245,15 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
         .on_close(|s: &mut WorkbenchState| {
             s.setup_flavor_menu_open = false;
         })
-        .on_choose(|s: &mut WorkbenchState, label, _| {
+        .on_choose(|s: &mut WorkbenchState, label, tx| {
             s.setup_flavor_menu_open = false;
             let chosen = if label == RuntimeFlavor::DirectMlVulkan.label_zh() {
                 RuntimeFlavor::DirectMlVulkan
             } else {
                 RuntimeFlavor::Cuda
             };
-            s.set_setup_flavor(chosen);
+            s.set_setup_flavor(chosen, Some(tx));
+            tx.instant();
         })
         .build(k, menus);
 
@@ -1226,13 +1277,15 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
         .on_close(|s: &mut WorkbenchState| {
             s.setup_hf_menu_open = false;
         })
-        .on_choose(|s: &mut WorkbenchState, label, _| {
+        .on_choose(|s: &mut WorkbenchState, label, tx| {
             s.setup_hf_menu_open = false;
-            s.setup_hf_policy = if label == HfSourcePolicy::PreferMirror.label_zh() {
+            let policy = if label == HfSourcePolicy::PreferMirror.label_zh() {
                 HfSourcePolicy::PreferMirror
             } else {
                 HfSourcePolicy::OfficialWithMirrorFallback
             };
+            s.set_setup_hf_policy(policy, Some(tx));
+            tx.instant();
         })
         .build(k, menus);
 
@@ -1256,7 +1309,7 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
                 k,
                 "HTTP 代理地址",
                 "留空表示直连（推荐直连 HF 镜像）；若使用本地代理可保持默认",
-                settings_input(&state.proxy_url, "代理地址", |s| &mut s.proxy_url)
+                settings_input(&state.proxy_url, "代理地址", SettingField::ProxyUrl, |s| &mut s.proxy_url)
                     .width(Some(240.0))
                     .build(k)
                     .key("setup-proxy"),
@@ -1267,7 +1320,10 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
                 "可选下载。若仅使用远程 OpenAI 接口翻译，可关闭此项直接跳过",
                 Switch::new(state.setup_include_translation)
                     .web()
-                    .on_toggle(|s: &mut WorkbenchState| s.toggle_setup_translation())
+                    .on_toggle_tx(|s: &mut WorkbenchState, tx| {
+                        s.toggle_setup_translation(Some(tx));
+                        tx.instant();
+                    })
                     .build(k)
                     .label("下载本地翻译模型")
                     .key("setup-include-translation"),
@@ -1328,7 +1384,7 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
         } else {
             "请先完成基础框架与视觉模型下载"
         })
-        .on_press(WorkbenchState::enter_workbench_from_setup)
+        .on_press_tx(WorkbenchState::enter_workbench_from_setup)
         .build(k)
         .key("setup-enter");
 
@@ -1347,7 +1403,7 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .help("跳过检测直接进入工作台（可稍后在设置中重新打开下载向导）")
-            .on_press(WorkbenchState::enter_workbench_from_setup)
+            .on_press_tx(WorkbenchState::enter_workbench_from_setup)
             .build(k)
             .key("setup-skip");
         action_row = action_row.child(skip_btn);
@@ -1564,6 +1620,7 @@ fn format_bytes_compact(bytes: u64) -> String {
 fn settings_input(
     edit: &TextEdit,
     label: &str,
+    field: SettingField,
     access: fn(&mut WorkbenchState) -> &mut TextEdit,
 ) -> TextInput {
     TextInput::new(edit)
@@ -1571,10 +1628,43 @@ fn settings_input(
         .width(Some(320.0))
         .height(28.0)
         .on_edit(access)
-        .on_change(|s: &mut WorkbenchState, tx| {
-            s.apply_engine_settings();
+        .on_change(move |s: &mut WorkbenchState, tx| {
+            s.commit_setting_change(field, tx);
             tx.instant();
         })
+}
+
+fn append_toast_overlay(state: &WorkbenchState, k: &Kit, overlays: &mut Vec<El>) {
+    let Some(entry) = state.settings_toast.front() else {
+        return;
+    };
+    let payload = &entry.options;
+    let glyph = match payload.kind {
+        SettingsToastKind::Saved => &oc::CIRCLE_CHECK,
+        SettingsToastKind::Undone => &oc::OUTLINE_UNDO,
+        SettingsToastKind::InvalidInput | SettingsToastKind::SaveError => {
+            &oc::OUTLINE_HEXAGONAL_WARNING
+        }
+    };
+    let mut toast = Toast::new("settings-toast", payload.title.as_str())
+        .description(payload.description.as_str())
+        .icon(k, glyph)
+        .on_close(|s: &mut WorkbenchState| {
+            s.dismiss_settings_toast(0.0);
+        });
+    if payload.undo_snapshot.is_some() {
+        toast = toast.action(k, "撤销", true, |s: &mut WorkbenchState, tx| {
+            s.undo_settings_toast(tx);
+            tx.instant();
+        });
+    }
+    let region = ToastRegion::new()
+        .toast(toast.build(k))
+        .build(k)
+        .on_hover_change(|s: &mut WorkbenchState, hovered, tx| {
+            s.hover_settings_toast(hovered, tx);
+        });
+    overlays.push(region);
 }
 
 fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
