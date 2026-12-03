@@ -4,6 +4,10 @@
 
 Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工作台与命令行工具。桌面端基于 `anomalyco/rune` 渲染，推理侧通过动态加载的 ONNX Runtime 与 `llama-server` 运行本地模型，无需安装 Python 环境或全局 CUDA Toolkit。
 
+![Ranga 桌面工作台主界面：左侧页面队列、中间中文嵌字实时预览、右侧逐气泡校对栏](assets/screenshots/workbench-translated.png)
+
+*完成 20 页 `.zip` 漫画处理（用时 `1m09.1s`）后的主工作台：左侧为页面队列，中间为中文嵌字 `实时` 预览，右侧为逐气泡原文对照与校对栏。*
+
 ## 核心特性
 
 - **六阶段自动翻译流水线。** 自动完成气泡识别与分割、文字行定位与假名过滤、日文漫画 OCR 识别、背景擦除修补、中文翻译以及气泡内竖排或横排嵌字合成。
@@ -32,6 +36,10 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 - **无纯 CPU 静默降级。** ONNX Runtime 会严格校验 CUDA 或 DirectML 提供程序可用性，`llama-server` 启动前也会校验 CUDA 或 Vulkan 显卡设备列表（见 `crates/manga-vision/src/runtime.rs`、`ocr.rs` 与 `crates/manga-translate/src/llama_server.rs`），无可用 GPU 时会明确报错提示。
 - **参考实测耗时。** 在 NVIDIA GeForce RTX 4050 Laptop GPU（6,141 MiB 显存）上对 `test/tt.cbz` 5 页样本（共 55 个区域、53 条译文，计入冷启动模型加载与导出 `.cbz`）进行 Release CLI 实测，切换 `PaddleOCR-VL` 前的历史基线端到端耗时为 DirectML 中位数 40.17 秒、CUDA 默认配置 48.19 秒（早期纯 CPU 回退基线为 149.61 秒）。
 
+![Ranga 内置端到端耗时分析面板](assets/screenshots/workbench-timing-analysis.png)
+
+*内置 **用时分析** 视图：实时统计 6 个阶段的累计耗时与占比，以及 20 页漫画逐页分阶段耗时明细。*
+
 ## 快速开始
 
 1. 获取发行产物中的安装程序 `Ranga-v0.1.0-...-win64-Setup.exe`（或绿色便携压缩包 `.zip`）。
@@ -39,6 +47,10 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 3. 打开 **Ranga**。如果同级 `models` 目录尚无模型或运行库，软件会自动进入居中的依赖下载欢迎页。
 4. 按本机显卡选择 **CUDA 12 加速** 或 **DirectML + Vulkan**；若仅用远程 OpenAI 翻译，可关闭 **下载本地翻译模型（Hy-MT3-1.8B）** 开关以节省空间；点击 **一键下载缺失依赖**。
 5. 依赖准备就绪后点击 **进入工作台**，将 PNG、JPEG、WebP、BMP、GIF 图片、文件夹、`.zip` 或 `.cbz` 漫画压缩包拖入窗口即可开始翻译。
+
+| 导入前拖放引导页 | 导入 20 页 `.zip` 压缩包后 |
+| :---: | :---: |
+| ![Ranga 等待导入漫画的初始工作台](assets/screenshots/workbench-empty.png) | ![Ranga 导入 20 页 zip 漫画包后的页面队列](assets/screenshots/workbench-imported.png) |
 
 ## 六阶段处理流程
 
@@ -52,6 +64,10 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 | 6. 竖横排嵌字与导出 | 在气泡安全框内自适应排版中文，合成图像并导出目标格式 | 内嵌字体 `LXGWMarkerGothic-Regular.ttf`，经由 `swash` 与 `skrifa` 渲染 |
 
 文字定位结果在页面 JSON 的每个文字行中记录旋转框 `polygon` 和倾斜角度 `angle_degrees`。角度相对最近的横轴或竖轴，顺时针为正；形状不足以可靠判断时为 `null`。现有去字和嵌字仍使用水平包围框，不会根据角度旋转译文。
+
+![流水线运行中的气泡与文字行定位实时叠加预览](assets/screenshots/workbench-detection-overlay.png)
+
+*流水线运行中（第 17/20 页 `文字已定位`）的 `实时` 画布叠加预览：显示识别出的对话气泡框与文字行定位框。*
 
 ## 桌面端操作与命令行用法
 

@@ -4,6 +4,10 @@
 
 Ranga is a native Windows desktop workbench and CLI tool that translates Japanese manga into Chinese. It runs in pure safe Rust (`#![forbid(unsafe_code)]`) on top of `anomalyco/rune`, dynamic-loaded ONNX Runtime, and `llama-server`, with no Python runtime or system CUDA Toolkit required.
 
+![Ranga desktop workbench showing a translated 20-page chapter with Chinese typesetting and per-bubble proofreading](assets/screenshots/workbench-translated.png)
+
+*Main workbench after finishing a 20-page `.zip` chapter (`1m09.1s`): page queue on the left, Chinese-typeset preview (`实时`) in the center, and per-bubble OCR and translation editor (`气泡校对`) on the right.*
+
 ## Core capabilities
 
 - **Automated 6-stage pipeline.** Ranga detects speech bubbles, locates text lines, separates furigana, recognizes Japanese manga text, inpaints backgrounds, translates text, and composites Chinese typesetting back onto each page.
@@ -32,6 +36,10 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 - **No silent CPU fallback.** ONNX sessions enforce CUDA or DirectML, and `llama-server` checks for a CUDA or Vulkan device at launch (`crates/manga-vision/src/runtime.rs`, `crates/manga-vision/src/ocr.rs`, `crates/manga-translate/src/llama_server.rs`).
 - **Measured reference throughput.** On an NVIDIA GeForce RTX 4050 Laptop GPU (6,141 MiB VRAM) processing 5 test pages from `test/tt.cbz` (55 regions, 53 translated bubbles, cold model load through `.cbz` export), historical Release CLI baselines finished in 40.17 s median with DirectML and 48.19 s with CUDA (recorded before the `PaddleOCR-VL` OCR upgrade, compared against 149.61 s on an older CPU fallback build).
 
+![Per-stage and per-page timing breakdown in Ranga](assets/screenshots/workbench-timing-analysis.png)
+
+*Built-in **用时分析** view showing per-stage totals (bubble detection, text localization, manga OCR, inpainting, translation, and typesetting) alongside per-page timings during a 20-page run.*
+
 ## Quick start
 
 1. Download `Ranga-v0.1.0-...-win64-Setup.exe` (or the portable `.zip` archive) from your release artifacts.
@@ -39,6 +47,10 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 3. Open **Ranga**. On first launch without local models, the setup screen lists missing components based on your GPU.
 4. Select **CUDA 12** or **DirectML + Vulkan**, keep or disable the optional 1.78 GB `Hy-MT3-1.8B` local translation model if you use a remote OpenAI endpoint, and select **一键下载缺失依赖**.
 5. Click **进入工作台**, drop PNG, JPEG, WebP, BMP, GIF, folder, `.zip`, or `.cbz` inputs into the window, and start the pipeline.
+
+| Drop zone before import | Imported 20-page `.zip` archive |
+| :---: | :---: |
+| ![Empty Ranga drop zone waiting for manga input](assets/screenshots/workbench-empty.png) | ![Ranga workbench after importing a 20-page zip archive](assets/screenshots/workbench-imported.png) |
 
 ## Translation pipeline
 
@@ -52,6 +64,10 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 | 6. Typesetting and export | Render Chinese vertical or horizontal text into bubble safe boxes and pack output | Embedded `LXGWMarkerGothic-Regular.ttf` via `swash` and `skrifa` |
 
 Each text line in the page JSON contains a rotated `polygon` and `angle_degrees`: clockwise skew relative to the nearest horizontal or vertical axis. The angle is `null` when the line shape is ambiguous. Inpainting and typesetting still use axis-aligned bounds and do not rotate translated text.
+
+![Live bubble and text-line detection overlay during pipeline execution](assets/screenshots/workbench-detection-overlay.png)
+
+*Live stage preview mid-run (`文字已定位`, page 17 of 20) displaying detected speech bubbles and text-line bounding boxes overlaid on the source page.*
 
 ## Desktop controls and CLI reference
 
