@@ -242,6 +242,125 @@ fn paint_solid_bubble(
             }
         }
     }
+
+    // Also sweep isolated interior ink strokes (e.g. vertical dashes `――` or tiny marks) inside solid bubbles,
+    // while leaving any ink component connected to the bubble mask boundary completely untouched.
+    if region.kind == BubbleKind::Speech
+        && let Some(m) = mask
+    {
+        erase_isolated_interior_ink(canvas, m, fill);
+    }
+}
+
+fn erase_isolated_interior_ink(canvas: &mut RgbImage, mask: &crate::BubbleMask, fill: Rgb<u8>) {
+    let mw = mask.width as usize;
+    let mh = mask.height as usize;
+    if mw < 5 || mh < 5 {
+        return;
+    }
+    let (img_w, img_h) = canvas.dimensions();
+    let fill_lum = ((u16::from(fill[0]) * 77 + u16::from(fill[1]) * 150 + u16::from(fill[2]) * 29) >> 8) as i16;
+    let total = mw * mh;
+    let mut is_ink = vec![false; total];
+    let mut keep_border = vec![false; total];
+    let mut queue: Vec<usize> = Vec::new();
+
+    for ly in 0..mh {
+        let py = mask.origin_y + ly as u32;
+        if py >= img_h {
+            continue;
+        }
+        for lx in 0..mw {
+            let px = mask.origin_x + lx as u32;
+            if px >= img_w {
+                continue;
+            }
+            let idx = ly * mw + lx;
+            if mask.data[idx] == 0 {
+                continue;
+            }
+            let p = canvas.get_pixel(px, py);
+            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+            if (lum - fill_lum).abs() < 45 {
+                continue;
+            }
+            is_ink[idx] = true;
+
+            let on_mask_edge = lx == 0
+                || ly == 0
+                || lx + 1 == mw
+                || ly + 1 == mh
+                || mask.data[(ly - 1) * mw + lx] == 0
+                || mask.data[(ly + 1) * mw + lx] == 0
+                || mask.data[ly * mw + (lx - 1)] == 0
+                || mask.data[ly * mw + (lx + 1)] == 0;
+            if on_mask_edge {
+                keep_border[idx] = true;
+                queue.push(idx);
+            }
+        }
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        let cx = cur % mw;
+        let cy = cur / mw;
+        for dy in -1i32..=1 {
+            let ny = cy as i32 + dy;
+            if ny < 0 || ny >= mh as i32 {
+                continue;
+            }
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                if nx < 0 || nx >= mw as i32 {
+                    continue;
+                }
+                let n_idx = ny as usize * mw + nx as usize;
+                if is_ink[n_idx] && !keep_border[n_idx] {
+                    keep_border[n_idx] = true;
+                    queue.push(n_idx);
+                }
+            }
+        }
+    }
+
+    for ly in 0..mh {
+        let py = mask.origin_y + ly as u32;
+        if py >= img_h {
+            continue;
+        }
+        for lx in 0..mw {
+            let px = mask.origin_x + lx as u32;
+            if px >= img_w {
+                continue;
+            }
+            let idx = ly * mw + lx;
+            if !is_ink[idx] || keep_border[idx] {
+                continue;
+            }
+            for dy in -2i32..=2 {
+                let ny = ly as i32 + dy;
+                if ny < 0 || ny >= mh as i32 {
+                    continue;
+                }
+                for dx in -2i32..=2 {
+                    let nx = lx as i32 + dx;
+                    if nx < 0 || nx >= mw as i32 {
+                        continue;
+                    }
+                    let n_idx = ny as usize * mw + nx as usize;
+                    if mask.data[n_idx] != 0 && !keep_border[n_idx] {
+                        canvas.put_pixel(mask.origin_x + nx as u32, mask.origin_y + ny as u32, fill);
+                    }
+                }
+            }
+        }
+    }
 }
 
 const LAMA_MAX_SIDE: u32 = 1536;

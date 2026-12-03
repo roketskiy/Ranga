@@ -180,6 +180,7 @@ pub fn locate_text_lines_with_session(
         }
 
         mark_furigana_and_sort(&mut lines, furigana_ratio, page_scale);
+        extend_speech_lines_over_vertical_strokes(&rgb, region.kind, bubble_mask, &mut lines);
         region.lines = lines;
     }
 
@@ -626,4 +627,150 @@ fn vertical_overlap(a: &Rect, b: &Rect) -> f32 {
         return 0.0;
     }
     (bottom - top) / a.height
+}
+
+/// Extends vertical speech-bubble text lines over thin vertical dashes (`ー`, `――`) missed by DB text detection.
+fn extend_speech_lines_over_vertical_strokes(
+    rgb: &RgbImage,
+    kind: BubbleKind,
+    bubble_mask: Option<&BubbleMask>,
+    lines: &mut [TextLine],
+) {
+    if kind != BubbleKind::Speech || lines.is_empty() {
+        return;
+    }
+    let Some(mask) = bubble_mask else {
+        return;
+    };
+    let Some(bg_lum) = estimate_mask_median_luminance(rgb, mask) else {
+        return;
+    };
+
+    let (img_w, img_h) = rgb.dimensions();
+    let mask_top = mask.origin_y as i32;
+    let mask_bottom = (mask.origin_y + mask.height) as i32;
+
+    for line in lines.iter_mut() {
+        if line.is_furigana || line.orientation != TextOrientation::Vertical {
+            continue;
+        }
+        let cx = line.bbox.center_x();
+        let half_w = (line.bbox.width * 0.42).clamp(6.0, 18.0);
+        let px0 = (cx - half_w).floor().max(0.0) as u32;
+        let px1 = (cx + half_w).ceil().min(img_w.saturating_sub(1) as f32) as u32;
+        if px1 <= px0 {
+            continue;
+        }
+
+        let gap_limit = (line.bbox.width * 1.8).clamp(24.0, 64.0) as i32;
+        let max_scan = (line.bbox.height.max(line.bbox.width * 4.0)).clamp(90.0, 260.0) as i32;
+
+        // Extend downward (e.g. "やめー", "対象ノ鬼号――").
+        let start_down = (line.bbox.bottom().ceil() as i32).max(mask_top);
+        let end_down = (start_down + max_scan).min(mask_bottom - 2).min(img_h as i32 - 1);
+        let mut last_down: Option<i32> = None;
+        let mut gap = 0i32;
+        for py in start_down..=end_down {
+            if !band_has_safe_mask_interior(mask, px0, px1, py as u32) {
+                break;
+            }
+            if band_has_ink(rgb, bg_lum, px0, px1, py as u32) {
+                last_down = Some(py);
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > gap_limit {
+                    break;
+                }
+            }
+        }
+
+        // Extend upward (e.g. "ーーた").
+        let start_up = (line.bbox.y.floor() as i32 - 1).min(mask_bottom - 1);
+        let end_up = (start_up - max_scan).max(mask_top + 2).max(0);
+        let mut last_up: Option<i32> = None;
+        let mut gap_up = 0i32;
+        let mut py = start_up;
+        while py >= end_up {
+            if !band_has_safe_mask_interior(mask, px0, px1, py as u32) {
+                break;
+            }
+            if band_has_ink(rgb, bg_lum, px0, px1, py as u32) {
+                last_up = Some(py);
+                gap_up = 0;
+            } else {
+                gap_up += 1;
+                if gap_up > gap_limit {
+                    break;
+                }
+            }
+            py -= 1;
+        }
+
+        if let Some(top_ink) = last_up {
+            let new_top = (top_ink as f32 - 3.0).max(mask.origin_y as f32 + 2.0);
+            if new_top < line.bbox.y {
+                let bottom = line.bbox.bottom();
+                line.bbox.y = new_top;
+                line.bbox.height = (bottom - new_top).max(line.bbox.height);
+            }
+        }
+        if let Some(bot_ink) = last_down {
+            let new_bot = (bot_ink as f32 + 4.0).min((mask.origin_y + mask.height) as f32 - 2.0);
+            if new_bot > line.bbox.bottom() {
+                line.bbox.height = (new_bot - line.bbox.y).max(line.bbox.height);
+            }
+        }
+    }
+}
+
+fn estimate_mask_median_luminance(rgb: &RgbImage, mask: &BubbleMask) -> Option<i16> {
+    let step = ((mask.width * mask.height) / 512).max(1);
+    let mut lums = Vec::with_capacity(512);
+    let mut idx = 0u32;
+    for ly in 0..mask.height {
+        for lx in 0..mask.width {
+            if mask.data[(ly * mask.width + lx) as usize] == 0 {
+                continue;
+            }
+            idx += 1;
+            if !idx.is_multiple_of(step) {
+                continue;
+            }
+            let p = rgb.get_pixel(mask.origin_x + lx, mask.origin_y + ly);
+            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+            lums.push(lum);
+        }
+    }
+    if lums.len() < 8 {
+        return None;
+    }
+    lums.sort_unstable();
+    Some(lums[lums.len() / 2])
+}
+
+fn band_has_safe_mask_interior(mask: &BubbleMask, px0: u32, px1: u32, py: u32) -> bool {
+    if py < 2 {
+        return false;
+    }
+    let cx = (px0 + px1) / 2;
+    let check_xs = [px0.max(2), cx.max(2), px1.max(2)];
+    check_xs.iter().any(|&x| {
+        mask.contains(x, py)
+            && mask.contains(x.saturating_sub(2), py)
+            && mask.contains(x + 2, py)
+            && mask.contains(x, py - 2)
+            && mask.contains(x, py + 2)
+    })
+}
+
+fn band_has_ink(rgb: &RgbImage, bg_lum: i16, px0: u32, px1: u32, py: u32) -> bool {
+    for px in px0..=px1 {
+        let p = rgb.get_pixel(px, py);
+        let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+        if (lum - bg_lum).abs() >= 52 {
+            return true;
+        }
+    }
+    false
 }

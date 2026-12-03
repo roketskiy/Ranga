@@ -254,6 +254,63 @@ impl BubbleRegion {
     pub fn should_preserve_original(&self) -> bool {
         is_non_dialogue_text(&self.source_ja)
     }
+
+    /// Infers reading orientation from Stage 2 detected text lines first, falling back to box geometry.
+    #[must_use]
+    pub fn inferred_orientation(&self) -> TextOrientation {
+        // Extreme flat free-text banners can have wide horizontal text split into tall per-char fragments.
+        if self.kind == BubbleKind::FreeText && self.bbox.width >= self.bbox.height * 2.0 {
+            return TextOrientation::Horizontal;
+        }
+
+        let mut strong_v = 0.0f32;
+        let mut strong_h = 0.0f32;
+        let mut any_v = 0usize;
+        let mut any_h = 0usize;
+
+        for line in self.lines.iter().filter(|l| !l.is_furigana) {
+            let w = line.bbox.width.max(0.0);
+            let h = line.bbox.height.max(0.0);
+            if w < 1.0 && h < 1.0 {
+                continue;
+            }
+            let aspect = w.max(h) / w.min(h).max(1.0);
+            match line.orientation {
+                TextOrientation::Vertical => {
+                    any_v += 1;
+                    if aspect >= 1.2 {
+                        strong_v += h;
+                    }
+                }
+                TextOrientation::Horizontal => {
+                    any_h += 1;
+                    if aspect >= 1.2 {
+                        strong_h += w;
+                    }
+                }
+            }
+        }
+
+        if strong_v > strong_h {
+            return TextOrientation::Vertical;
+        }
+        if strong_h > strong_v {
+            return TextOrientation::Horizontal;
+        }
+        if any_v > any_h && self.bbox.height >= self.bbox.width * 0.88 {
+            return TextOrientation::Vertical;
+        }
+        if any_h > any_v && self.bbox.width >= self.bbox.height * 0.88 {
+            return TextOrientation::Horizontal;
+        }
+        if self.bbox.height >= self.bbox.width * 1.15
+            || self.safe_rect.height >= self.safe_rect.width * 1.15
+        {
+            TextOrientation::Vertical
+        } else {
+            TextOrientation::Horizontal
+        }
+    }
 }
 
 /// Classifies OCR text that has no semantic dialogue to translate (hearts, punctuation, or empty marks).

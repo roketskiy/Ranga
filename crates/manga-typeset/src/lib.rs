@@ -107,22 +107,40 @@ pub fn render_translated_page(
         if text.is_empty() || bubble.should_preserve_original() {
             continue;
         }
-        let orientation = bubble.layout_override.unwrap_or(
-            if bubble.safe_rect.height >= bubble.safe_rect.width * 1.15 {
-                TextOrientation::Vertical
-            } else {
-                TextOrientation::Horizontal
-            },
-        );
+        let orientation = bubble
+            .layout_override
+            .unwrap_or_else(|| bubble.inferred_orientation());
         let scale_mul = bubble.font_scale_override.unwrap_or(1.0).clamp(0.4, 2.5);
         let palette = choose_text_palette(&canvas, bubble);
+        let orig_char_px = estimate_source_char_size(bubble);
+        let canvas_dims = canvas.dimensions();
 
         match orientation {
             TextOrientation::Vertical => {
-                draw_vertical_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, palette);
+                draw_vertical_bubble(
+                    &mut canvas,
+                    bubble,
+                    canvas_dims,
+                    orig_char_px,
+                    text,
+                    font_ref,
+                    &mut ctx,
+                    scale_mul,
+                    palette,
+                );
             }
             TextOrientation::Horizontal => {
-                draw_horizontal_bubble(&mut canvas, &bubble.safe_rect, text, font_ref, &mut ctx, scale_mul, palette);
+                draw_horizontal_bubble(
+                    &mut canvas,
+                    bubble,
+                    canvas_dims,
+                    orig_char_px,
+                    text,
+                    font_ref,
+                    &mut ctx,
+                    scale_mul,
+                    palette,
+                );
             }
         }
     }
@@ -189,9 +207,190 @@ fn rgb_luminance(r: u8, g: u8, b: u8) -> u8 {
     ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8
 }
 
+const VERTICAL_CELL_H_FACTOR: f32 = 1.02;
+const VERTICAL_COL_STEP_FACTOR: f32 = 1.12;
+const HORIZONTAL_CHAR_STEP_FACTOR: f32 = 1.00;
+const HORIZONTAL_LINE_STEP_FACTOR: f32 = 1.14;
+
+/// Estimates original Japanese glyph pixel size from Stage 2 detected text lines.
+fn estimate_source_char_size(bubble: &BubbleRegion) -> Option<f32> {
+    let mut samples: Vec<f32> = bubble
+        .lines
+        .iter()
+        .filter(|l| !l.is_furigana && l.bbox.width >= 6.0 && l.bbox.height >= 6.0)
+        .map(|l| {
+            if l.bbox.height >= l.bbox.width * 1.15 {
+                l.bbox.width
+            } else if l.bbox.width >= l.bbox.height * 1.15 {
+                l.bbox.height
+            } else {
+                l.bbox.width.min(l.bbox.height)
+            }
+        })
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(f32::total_cmp);
+    Some(samples[samples.len() / 2])
+}
+
+/// Precomputed horizontal polygon scanlines inside a bubble contour for non-rectangular safe fitting.
+struct ContourProfile {
+    spans: Vec<(f32, f32, f32)>,
+}
+
+impl ContourProfile {
+    fn from_bubble(bubble: &BubbleRegion) -> Option<Self> {
+        if bubble.kind != BubbleKind::Speech || bubble.contour.len() < 6 {
+            return None;
+        }
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        for pt in &bubble.contour {
+            y_min = y_min.min(pt.y);
+            y_max = y_max.max(pt.y);
+        }
+        if !y_min.is_finite() || !y_max.is_finite() || y_max - y_min < 16.0 {
+            return None;
+        }
+        let y0 = y_min.floor() as i32;
+        let y1 = y_max.ceil() as i32;
+        let safe = &bubble.safe_rect;
+        let cx = safe.center_x();
+        let mut spans = Vec::with_capacity(((y1 - y0) / 2 + 2).max(0) as usize);
+        let mut xs = Vec::with_capacity(8);
+
+        let mut y = y0;
+        while y <= y1 {
+            let sy = y as f32 + 0.5;
+            xs.clear();
+            let n = bubble.contour.len();
+            for i in 0..n {
+                let a = bubble.contour[i];
+                let b = bubble.contour[(i + 1) % n];
+                let crosses = (a.y <= sy && b.y > sy) || (b.y <= sy && a.y > sy);
+                if crosses {
+                    let t = (sy - a.y) / (b.y - a.y);
+                    xs.push(a.x + t * (b.x - a.x));
+                }
+            }
+            if xs.len() >= 2 {
+                xs.sort_by(f32::total_cmp);
+                let mut best_pair: Option<(f32, f32)> = None;
+                let mut best_score = f32::NEG_INFINITY;
+                for pair in xs.as_chunks::<2>().0 {
+                    let xl = pair[0];
+                    let xr = pair[1];
+                    if xr - xl < 8.0 {
+                        continue;
+                    }
+                    let overlap = xr.min(safe.right()) - xl.max(safe.x);
+                    let contains_cx = if xl <= cx && cx <= xr { 1000.0 } else { 0.0 };
+                    let score = contains_cx + overlap;
+                    if score > best_score {
+                        best_score = score;
+                        best_pair = Some((xl, xr));
+                    }
+                }
+                if let Some((xl, xr)) = best_pair {
+                    spans.push((sy, xl, xr));
+                }
+            }
+            y += 2;
+        }
+
+        if spans.len() < 4 {
+            None
+        } else {
+            Some(Self { spans })
+        }
+    }
+
+    fn core_horizontal_bounds(&self, safe_rect: &Rect) -> (f32, f32) {
+        let band_top = safe_rect.y + safe_rect.height * 0.22;
+        let band_bot = safe_rect.bottom() - safe_rect.height * 0.22;
+        let mut inner_l = f32::NEG_INFINITY;
+        let mut inner_r = f32::INFINITY;
+        let mut matched = false;
+        for &(sy, xl, xr) in &self.spans {
+            if sy >= band_top && sy <= band_bot {
+                inner_l = inner_l.max(xl);
+                inner_r = inner_r.min(xr);
+                matched = true;
+            }
+        }
+        if !matched || inner_r <= inner_l + 16.0 {
+            return (safe_rect.x, safe_rect.right());
+        }
+        let w = inner_r - inner_l;
+        let margin_x = (w * 0.045).clamp(2.0, 8.0);
+        let eff_l = (inner_l + margin_x).min(safe_rect.x);
+        let eff_r = (inner_r - margin_x).max(safe_rect.right());
+        (eff_l, eff_r)
+    }
+
+    fn column_y_span(&self, col_cx: f32, half_w: f32, safe_rect: &Rect) -> (f32, f32) {
+        let need_l = col_cx - half_w;
+        let need_r = col_cx + half_w;
+        let mut best_y0 = 0.0f32;
+        let mut best_y1 = 0.0f32;
+        let mut best_len = 0.0f32;
+
+        let mut in_run = false;
+        let mut run_y0 = 0.0f32;
+        let mut run_y1 = 0.0f32;
+        for &(sy, xl, xr) in &self.spans {
+            let fits = (xl + 2.0) <= need_l && (xr - 2.0) >= need_r;
+            if fits {
+                if !in_run {
+                    in_run = true;
+                    run_y0 = sy;
+                }
+                run_y1 = sy;
+            } else if in_run {
+                let len = run_y1 - run_y0;
+                let overlaps_safe = run_y1 >= safe_rect.y && run_y0 <= safe_rect.bottom();
+                if overlaps_safe && len > best_len {
+                    best_len = len;
+                    best_y0 = run_y0;
+                    best_y1 = run_y1;
+                }
+                in_run = false;
+            }
+        }
+        if in_run {
+            let len = run_y1 - run_y0;
+            let overlaps_safe = run_y1 >= safe_rect.y && run_y0 <= safe_rect.bottom();
+            if overlaps_safe && len > best_len {
+                best_len = len;
+                best_y0 = run_y0;
+                best_y1 = run_y1;
+            }
+        }
+
+        if best_len < 12.0 {
+            return (safe_rect.y, safe_rect.height);
+        }
+        let margin_y = (best_len * 0.045).clamp(2.0, 8.0);
+        let mut eff_y0 = best_y0 + margin_y;
+        let mut eff_y1 = best_y1 - margin_y;
+        if col_cx >= safe_rect.x + half_w * 0.4 && col_cx <= safe_rect.right() - half_w * 0.4 {
+            eff_y0 = eff_y0.min(safe_rect.y);
+            eff_y1 = eff_y1.max(safe_rect.bottom());
+        }
+        let eff_h = (eff_y1 - eff_y0).max(12.0);
+        (eff_y0, eff_h)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_vertical_bubble(
     canvas: &mut RgbaImage,
-    box_rect: &Rect,
+    bubble: &BubbleRegion,
+    canvas_dims: (u32, u32),
+    orig_char_px: Option<f32>,
     text: &str,
     font: FontRef<'_>,
     ctx: &mut ScaleContext,
@@ -203,20 +402,50 @@ fn draw_vertical_bubble(
         return;
     }
 
-    let font_size = choose_vertical_font_size(box_rect, &chars) * scale_mul;
-    let cell_h = (font_size * 1.08).max(12.0);
-    let col_step = (font_size * 1.24).max(14.0);
-    let max_rows = ((box_rect.height / cell_h).floor() as usize).max(1);
+    let box_rect = &bubble.safe_rect;
+    let contour_profile = ContourProfile::from_bubble(bubble);
+    let (avail_l, avail_r) = contour_profile
+        .as_ref()
+        .map_or((box_rect.x, box_rect.right()), |p| p.core_horizontal_bounds(box_rect));
+    let avail_w = (avail_r - avail_l).max(box_rect.width);
+    let avail_cx = (avail_l + avail_r) * 0.5;
 
-    let columns = split_vertical_columns(&chars, max_rows);
+    let base_font_size = choose_vertical_font_size(
+        box_rect,
+        avail_l,
+        avail_w,
+        avail_cx,
+        contour_profile.as_ref(),
+        canvas_dims,
+        orig_char_px,
+        &chars,
+    );
+    let cell_h_solve = (base_font_size * VERTICAL_CELL_H_FACTOR).max(12.0);
+    let (_, center_h) = contour_profile
+        .as_ref()
+        .map_or((box_rect.y, box_rect.height), |p| {
+            p.column_y_span(avail_cx, base_font_size * 0.45, box_rect)
+        });
+    let max_rows = ((center_h / cell_h_solve).floor() as usize).max(1);
+    let columns = split_balanced_columns(&chars, max_rows);
+
+    let font_size = base_font_size * scale_mul;
+    let cell_h = (font_size * VERTICAL_CELL_H_FACTOR).max(12.0);
+    let col_step = (font_size * VERTICAL_COL_STEP_FACTOR).max(13.0);
+
     let total_w = columns.len() as f32 * col_step;
-    // Start centered horizontally inside safe_rect, reading right-to-left.
-    let group_right = (box_rect.center_x() + total_w * 0.5).min(box_rect.right());
+    // Start centered horizontally inside usable contour width, reading right-to-left.
+    let group_right = (avail_cx + total_w * 0.5).min(avail_r);
 
     for (col_idx, col_chars) in columns.iter().enumerate() {
         let col_cx = group_right - (col_idx as f32 + 0.5) * col_step;
+        let (col_box_y, col_box_h) = contour_profile
+            .as_ref()
+            .map_or((box_rect.y, box_rect.height), |p| {
+                p.column_y_span(col_cx, base_font_size * 0.45, box_rect)
+            });
         let col_h = col_chars.len() as f32 * cell_h;
-        let start_y = box_rect.y + ((box_rect.height - col_h).max(0.0)) * 0.5;
+        let start_y = col_box_y + ((col_box_h - col_h).max(0.0)) * 0.5;
 
         for (row_idx, &ch) in col_chars.iter().enumerate() {
             let cy = start_y + (row_idx as f32 + 0.5) * cell_h;
@@ -238,9 +467,12 @@ fn draw_vertical_bubble(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_horizontal_bubble(
     canvas: &mut RgbaImage,
-    box_rect: &Rect,
+    bubble: &BubbleRegion,
+    canvas_dims: (u32, u32),
+    orig_char_px: Option<f32>,
     text: &str,
     font: FontRef<'_>,
     ctx: &mut ScaleContext,
@@ -252,19 +484,30 @@ fn draw_horizontal_bubble(
         return;
     }
 
-    let font_size = choose_horizontal_font_size(box_rect, &chars) * scale_mul;
-    let char_step = (font_size * 1.04).max(11.0);
-    let line_step = (font_size * 1.24).max(14.0);
-    let max_cols = ((box_rect.width / char_step).floor() as usize).max(1);
+    let box_rect = &bubble.safe_rect;
+    let contour_profile = ContourProfile::from_bubble(bubble);
+    let (avail_l, avail_r) = contour_profile
+        .as_ref()
+        .map_or((box_rect.x, box_rect.right()), |p| p.core_horizontal_bounds(box_rect));
+    let avail_w = (avail_r - avail_l).max(box_rect.width);
 
-    let lines = split_vertical_columns(&chars, max_cols);
+    let base_font_size =
+        choose_horizontal_font_size(box_rect, avail_w, canvas_dims, orig_char_px, &chars);
+    let char_step_solve = (base_font_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
+    let max_cols = ((avail_w / char_step_solve).floor() as usize).max(1);
+    let lines = split_balanced_columns(&chars, max_cols);
+
+    let font_size = base_font_size * scale_mul;
+    let char_step = (font_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
+    let line_step = (font_size * HORIZONTAL_LINE_STEP_FACTOR).max(13.0);
+
     let total_h = lines.len() as f32 * line_step;
     let start_y = box_rect.y + ((box_rect.height - total_h).max(0.0)) * 0.5;
 
     for (line_idx, line_chars) in lines.iter().enumerate() {
         let cy = start_y + (line_idx as f32 + 0.5) * line_step;
         let line_w = line_chars.len() as f32 * char_step;
-        let start_x = box_rect.x + ((box_rect.width - line_w).max(0.0)) * 0.5;
+        let start_x = avail_l + ((avail_w - line_w).max(0.0)) * 0.5;
 
         for (col_idx, &ch) in line_chars.iter().enumerate() {
             let cx = start_x + (col_idx as f32 + 0.5) * char_step;
@@ -273,71 +516,195 @@ fn draw_horizontal_bubble(
     }
 }
 
-fn choose_vertical_font_size(box_rect: &Rect, chars: &[char]) -> f32 {
-    let max_size = (box_rect.width.min(box_rect.height) * 0.28).clamp(16.0, 34.0);
+#[allow(clippy::too_many_arguments)]
+fn choose_vertical_font_size(
+    box_rect: &Rect,
+    avail_l: f32,
+    avail_w: f32,
+    avail_cx: f32,
+    contour: Option<&ContourProfile>,
+    canvas_dims: (u32, u32),
+    orig_char_px: Option<f32>,
+    chars: &[char],
+) -> f32 {
+    let page_scale = (canvas_dims.0.min(canvas_dims.1) as f32 / 850.0).clamp(0.75, 4.0);
+    let non_ws_count = chars.iter().filter(|c| !c.is_whitespace()).count().max(1);
+    let core_h = contour.map_or(box_rect.height, |p| p.column_y_span(avail_cx, 10.0, box_rect).1);
+    let geo_cap = (avail_w / VERTICAL_COL_STEP_FACTOR).min(core_h / VERTICAL_CELL_H_FACTOR);
+    let max_size = match orig_char_px {
+        Some(orig) => {
+            let target_cap = (orig * 1.32).max(18.0 * page_scale);
+            target_cap.min(geo_cap).clamp(13.0, 88.0 * page_scale)
+        }
+        None => {
+            let factor = if non_ws_count <= 4 { 0.56 } else { 0.42 };
+            (avail_w.min(core_h) * factor)
+                .min(geo_cap)
+                .clamp(16.0, 68.0 * page_scale)
+        }
+    };
+
+    let avail_r = avail_l + avail_w;
     let mut size = max_size;
     while size > 11.0 {
-        let cell_h = size * 1.08;
-        let col_step = size * 1.24;
-        let max_rows = ((box_rect.height / cell_h).floor() as usize).max(1);
-        let cols = split_vertical_columns(chars, max_rows);
-        if (cols.len() as f32 * col_step) <= box_rect.width * 1.02 {
-            return size;
+        let cell_h = size * VERTICAL_CELL_H_FACTOR;
+        let col_step = size * VERTICAL_COL_STEP_FACTOR;
+        let (_, center_h) = contour.map_or((box_rect.y, box_rect.height), |p| {
+            p.column_y_span(avail_cx, size * 0.45, box_rect)
+        });
+        let max_rows = ((center_h / cell_h).floor() as usize).max(1);
+        let cols = split_balanced_columns(chars, max_rows);
+        let total_w = cols.len() as f32 * col_step;
+        if total_w <= avail_w * 1.03 {
+            let group_right = (avail_cx + total_w * 0.5).min(avail_r);
+            let all_cols_fit = cols.iter().enumerate().all(|(col_idx, col_chars)| {
+                let col_cx = group_right - (col_idx as f32 + 0.5) * col_step;
+                let (_, col_h) = contour.map_or((box_rect.y, box_rect.height), |p| {
+                    p.column_y_span(col_cx, size * 0.45, box_rect)
+                });
+                (col_chars.len() as f32 * cell_h) <= col_h * 1.03
+            });
+            if all_cols_fit {
+                return size;
+            }
         }
-        size -= 1.5;
+        size -= 0.75;
     }
     11.0
 }
 
-fn choose_horizontal_font_size(box_rect: &Rect, chars: &[char]) -> f32 {
-    let max_size = (box_rect.width.min(box_rect.height) * 0.28).clamp(16.0, 34.0);
+fn choose_horizontal_font_size(
+    box_rect: &Rect,
+    avail_w: f32,
+    canvas_dims: (u32, u32),
+    orig_char_px: Option<f32>,
+    chars: &[char],
+) -> f32 {
+    let page_scale = (canvas_dims.0.min(canvas_dims.1) as f32 / 850.0).clamp(0.75, 4.0);
+    let non_ws_count = chars.iter().filter(|c| !c.is_whitespace()).count().max(1);
+    let geo_cap = (box_rect.height / HORIZONTAL_LINE_STEP_FACTOR).min(avail_w / HORIZONTAL_CHAR_STEP_FACTOR);
+    let max_size = match orig_char_px {
+        Some(orig) => {
+            let target_cap = (orig * 1.32).max(18.0 * page_scale);
+            target_cap.min(geo_cap).clamp(13.0, 88.0 * page_scale)
+        }
+        None => {
+            let factor = if non_ws_count <= 4 { 0.56 } else { 0.42 };
+            (avail_w.min(box_rect.height) * factor)
+                .min(geo_cap)
+                .clamp(16.0, 68.0 * page_scale)
+        }
+    };
+
     let mut size = max_size;
     while size > 11.0 {
-        let char_step = size * 1.04;
-        let line_step = size * 1.24;
-        let max_cols = ((box_rect.width / char_step).floor() as usize).max(1);
-        let lines = split_vertical_columns(chars, max_cols);
-        if (lines.len() as f32 * line_step) <= box_rect.height * 1.02 {
+        let char_step = size * HORIZONTAL_CHAR_STEP_FACTOR;
+        let line_step = size * HORIZONTAL_LINE_STEP_FACTOR;
+        let max_cols = ((avail_w / char_step).floor() as usize).max(1);
+        let lines = split_balanced_columns(chars, max_cols);
+        let max_line_len = lines.iter().map(Vec::len).max().unwrap_or(0);
+        if (lines.len() as f32 * line_step) <= box_rect.height * 1.03
+            && (max_line_len as f32 * char_step) <= avail_w * 1.03
+        {
             return size;
         }
-        size -= 1.5;
+        size -= 0.75;
     }
     11.0
 }
 
-fn split_vertical_columns(chars: &[char], max_per_col: usize) -> Vec<Vec<char>> {
+fn split_balanced_columns(chars: &[char], max_per_col: usize) -> Vec<Vec<char>> {
+    let max_per_col = max_per_col.max(1);
     let mut cols: Vec<Vec<char>> = Vec::new();
-    let mut cur = Vec::new();
-    for &ch in chars {
-        if ch == '\n' {
-            if !cur.is_empty() {
-                cols.push(std::mem::take(&mut cur));
-            }
+
+    for segment in chars.split(|&c| c == '\n') {
+        if segment.is_empty() {
             continue;
         }
-        // Keep closing/pause punctuation attached to the end of the previous column/line.
-        if cur.is_empty() && !cols.is_empty() && is_trailing_punct(ch) {
-            if let Some(prev) = cols.last_mut() {
-                prev.push(ch);
-            }
+        if segment.len() <= max_per_col {
+            cols.push(segment.to_vec());
             continue;
         }
-        cur.push(ch);
-        if cur.len() >= max_per_col {
-            cols.push(std::mem::take(&mut cur));
+
+        let mut start = 0usize;
+        let seg_len = segment.len();
+        while start < seg_len {
+            let rem = seg_len - start;
+            if rem <= max_per_col {
+                cols.push(segment[start..seg_len].to_vec());
+                break;
+            }
+            let remaining_cols = rem.div_ceil(max_per_col).max(2);
+            let min_len = rem.saturating_sub((remaining_cols - 1) * max_per_col).max(1);
+            let max_len = max_per_col.min(rem - 1);
+            let ideal_len = rem.div_ceil(remaining_cols).clamp(min_len, max_len);
+
+            let win_lo = ideal_len.saturating_sub(2).max(min_len);
+            let win_hi = (ideal_len + 1).min(max_len);
+            let mut chosen_len = None;
+            let mut best_dist = usize::MAX;
+            for cand in win_lo..=win_hi {
+                let end = start + cand;
+                if is_break_after_punct(segment[end - 1])
+                    && (end >= seg_len || !is_trailing_punct(segment[end]))
+                {
+                    let dist = cand.abs_diff(ideal_len);
+                    if dist < best_dist {
+                        best_dist = dist;
+                        chosen_len = Some(cand);
+                    }
+                }
+            }
+
+            let mut len = chosen_len.unwrap_or(ideal_len);
+            while start + len < seg_len && is_trailing_punct(segment[start + len]) {
+                len += 1;
+            }
+            if len == rem {
+                cols.push(segment[start..seg_len].to_vec());
+                break;
+            }
+            cols.push(segment[start..start + len].to_vec());
+            start += len;
         }
     }
-    if !cur.is_empty() {
-        cols.push(cur);
-    }
+
     if cols.is_empty() {
         cols.push(Vec::new());
     }
     cols
 }
 
+fn is_break_after_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '！' | '？' | '：' | '；' | '…' | '—' | '!' | '?' | ',' | '.' | ' '
+    )
+}
+
 fn is_trailing_punct(ch: char) -> bool {
-    matches!(ch, '，' | '。' | '、' | '！' | '？' | '：' | '；' | '」' | '』' | '）' | '】' | '》' | '!' | '?' | ',' | '.')
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '！'
+            | '？'
+            | '：'
+            | '；'
+            | '…'
+            | '—'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '）'
+            | '】'
+            | '》'
+            | '!'
+            | '?'
+            | ','
+            | '.'
+    )
 }
 
 fn map_vertical_char(ch: char) -> char {
@@ -348,10 +715,10 @@ fn map_vertical_char(ch: char) -> char {
         '）' => '︶',
         '[' | '【' => '︻',
         ']' | '】' => '︼',
-        '「' => '﹁',
-        '」' => '﹂',
-        '『' => '﹃',
-        '』' => '﹄',
+        '「' | '“' => '﹁',
+        '」' | '”' => '﹂',
+        '『' | '‘' => '﹃',
+        '』' | '’' => '﹄',
         '《' => '︽',
         '》' => '︾',
         '〈' => '︿',

@@ -181,9 +181,9 @@ pub fn translate_page(
             .into_inner()
             .map_err(|_| TranslateError::Server("translation worker mutex poisoned".to_string()))?;
         for ((bubble_idx, _), maybe_res) in order_ids.into_iter().zip(results) {
-            let translated = maybe_res.ok_or_else(|| {
+            let translated = normalize_manga_translation(&maybe_res.ok_or_else(|| {
                 TranslateError::Server("missing translation result".to_string())
-            })??;
+            })??);
             summary_lines.push(translated.clone());
             page.bubbles[bubble_idx].translated_zh = translated;
         }
@@ -220,6 +220,7 @@ pub fn translate_page(
                     &params,
                 )?,
             };
+            let translated = normalize_manga_translation(&translated);
             summary_lines.push(translated.clone());
             page.bubbles[bubble_idx].translated_zh = translated;
         }
@@ -265,6 +266,72 @@ fn translate_single_with_retry(
     } else {
         Ok(second)
     }
+}
+
+fn normalize_manga_translation(raw: &str) -> String {
+    let mut cleaned: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(normalize_punct_runs)
+        .collect();
+    if let Some(last) = cleaned.last_mut() {
+        *last = last.trim_end_matches(['。', '．']).trim_end().to_string();
+    }
+    cleaned
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Unifies 3-dot/multi-dot ellipses to standard Chinese 6-dot `……` and replaces stray prolonged `ー` runs with `——`.
+fn normalize_punct_runs(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '…' | '⋯' | '‥') {
+            while i < chars.len() && matches!(chars[i], '…' | '⋯' | '‥' | '.') {
+                i += 1;
+            }
+            out.push_str("……");
+            continue;
+        }
+        if ch == '.' {
+            let start = i;
+            while i < chars.len() && chars[i] == '.' {
+                i += 1;
+            }
+            if i - start >= 2 {
+                out.push_str("……");
+            } else {
+                out.push('.');
+            }
+            continue;
+        }
+        if ch == 'ー' {
+            let prev_kana = i > 0 && is_kana(chars[i - 1]);
+            let mut end = i;
+            while end < chars.len() && chars[end] == 'ー' {
+                end += 1;
+            }
+            let next_kana = end < chars.len() && is_kana(chars[end]);
+            if !prev_kana && !next_kana {
+                out.push_str("——");
+            } else {
+                for _ in i..end {
+                    out.push('ー');
+                }
+            }
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 fn is_kana(c: char) -> bool {

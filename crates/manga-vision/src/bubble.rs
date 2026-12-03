@@ -608,8 +608,8 @@ fn compute_safe_rect(mask: &BubbleMask, fallback: &Rect) -> Rect {
     }
 
     if best_area == 0 {
-        let pad_x = fallback.width * 0.14;
-        let pad_y = fallback.height * 0.12;
+        let pad_x = (fallback.width * 0.06).clamp(2.0, 10.0);
+        let pad_y = (fallback.height * 0.06).clamp(2.0, 10.0);
         return Rect::new(
             fallback.x + pad_x,
             fallback.y + pad_y,
@@ -619,8 +619,9 @@ fn compute_safe_rect(mask: &BubbleMask, fallback: &Rect) -> Rect {
     }
 
     let (rx, ry, rw, rh) = best_rect;
-    let margin_x = (rw as f32 * 0.10).clamp(4.0, 18.0);
-    let margin_y = (rh as f32 * 0.10).clamp(4.0, 18.0);
+    // Mask is already eroded inward by 3px; keep only a compact breathing margin inside the contour.
+    let margin_x = (rw as f32 * 0.045).clamp(2.0, 8.0);
+    let margin_y = (rh as f32 * 0.045).clamp(2.0, 8.0);
     Rect::new(
         (mask.origin_x as f32) + rx as f32 + margin_x,
         (mask.origin_y as f32) + ry as f32 + margin_y,

@@ -1262,13 +1262,10 @@ impl WorkbenchState {
             let next = match bubble.layout_override {
                 Some(TextOrientation::Vertical) => TextOrientation::Horizontal,
                 Some(TextOrientation::Horizontal) => TextOrientation::Vertical,
-                None => {
-                    if bubble.safe_rect.height >= bubble.safe_rect.width * 1.15 {
-                        TextOrientation::Horizontal
-                    } else {
-                        TextOrientation::Vertical
-                    }
-                }
+                None => match bubble.inferred_orientation() {
+                    TextOrientation::Vertical => TextOrientation::Horizontal,
+                    TextOrientation::Horizontal => TextOrientation::Vertical,
+                },
             };
             bubble.layout_override = Some(next);
         }

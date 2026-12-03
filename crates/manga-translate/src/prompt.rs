@@ -47,10 +47,10 @@ pub fn build_page_messages(
     }
 
     prompt.push_str(&format!(
-        "# 任务目标\n将下方 json_input 中的 JSON 格式漫画台词翻译为 {target_language}。\n\n\
+        "# 任务目标\n将下方 json_input 中的 JSON 格式漫画台词翻译为简练自然的 {target_language}。\n\n\
          # 严格约束\n\
          1. 结构锁定：绝对保持原有的 JSON 键名（\"1\"、\"2\" 等）和数据结构不变，仅输出合法 JSON，不要额外解释。\n\
-         2. 选择性翻译：仅翻译 JSON 中的日文台词字符串值，注意结合上下文语境补全省略主语与语气，并容错修正明显的 OCR 错别字。\n\
+         2. 漫画口语精简：仅翻译 JSON 中的日文台词字符串值，结合语境译为贴合气泡篇幅的自然口语短句，避免冗余主语和书面长句，容错修正明显 OCR 错别字；省略号统一使用六点“……”，气泡句末通常不加句号（保留 ！、？、…… 等语气标点）。\n\
          3. 禁止修改：严禁修改或翻译任何 JSON 键名。\n\n\
          # 数据输入\n{json_input}"
     ));
@@ -65,7 +65,7 @@ pub fn build_page_messages(
         Ok(vec![
             ChatMessage {
                 role: "system".to_string(),
-                content: "你是专业的日漫汉化翻译助手，擅长结合漫画上下句语境给出自然口语化的中文台词，并严格输出合法 JSON。".to_string(),
+                content: "你是专业的日漫汉化翻译助手，擅长结合漫画上下句语境给出简练自然的中文口语台词（气泡句末不加句号），并严格输出合法 JSON。".to_string(),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -100,11 +100,11 @@ pub fn build_single_messages(
     }
     if is_local_hymt3 {
         prompt.push_str(&format!(
-            "将以下日语漫画文本准确翻译为 {target_language}，使用自然流畅的口语，只输出翻译结果，不要额外解释：\n\n{source_text}"
+            "将以下日语漫画文本简练翻译为自然口语化的 {target_language}，贴合气泡篇幅且句末不加句号，只输出翻译结果，不要额外解释：\n\n{source_text}"
         ));
     } else {
         prompt.push_str(&format!(
-            "将以下文本翻译为 {target_language}，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}"
+            "将以下日语漫画文本简练翻译为 {target_language}，使用自然口语短句且句末不加句号，注意只需要输出翻译后的结果，不要额外解释：\n\n{source_text}"
         ));
     }
 
@@ -117,7 +117,7 @@ pub fn build_single_messages(
         vec![
             ChatMessage {
                 role: "system".to_string(),
-                content: "你是专业的日漫汉化翻译助手，只输出翻译后的中文台词，不附带解释。".to_string(),
+                content: "你是专业的日漫汉化翻译助手，只输出简练自然的中文口语台词（句末不加句号），不附带解释。".to_string(),
             },
             ChatMessage {
                 role: "user".to_string(),
