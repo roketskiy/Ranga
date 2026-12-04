@@ -93,5 +93,7 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 dbg_macro = "deny"
 let_underscore_must_use = "deny"
+wildcard_imports = "deny"
 expect_used = "warn"
+fn_params_excessive_bools = "warn"
 unwrap_used = "warn"

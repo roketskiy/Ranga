@@ -46,6 +46,9 @@ jobs:
         with:
           cache-on-failure: true
 
+      - name: Run rustfmt (--check)
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy (--all-targets -D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
