@@ -12,6 +12,7 @@ use image::RgbaImage;
 use manga_core::BubbleKind;
 use manga_core::BubbleRegion;
 use manga_core::InpaintMode;
+use manga_core::Point;
 use manga_core::Rect;
 use manga_core::TextOrientation;
 use swash::FontRef;
@@ -19,6 +20,7 @@ use swash::scale::Render;
 use swash::scale::ScaleContext;
 use swash::scale::Source;
 use swash::scale::image::Content;
+use swash::scale::image::Image;
 use thiserror::Error;
 
 const DEFAULT_MANGA_FONT: &[u8] = include_bytes!("../assets/LXGWMarkerGothic-Regular.ttf");
@@ -101,47 +103,29 @@ pub fn render_translated_page(
         return Err(TypesetError::FontNotFound("Invalid font table".to_string()));
     };
     let mut ctx = ScaleContext::new();
+    let canvas_dims = canvas.dimensions();
+    let mut texts = Vec::new();
 
     for bubble in bubbles {
         let text = bubble.translated_zh.trim();
         if text.is_empty() || bubble.should_preserve_original() {
             continue;
         }
-        let orientation = bubble
-            .layout_override
-            .unwrap_or_else(|| bubble.inferred_orientation());
-        let scale_mul = bubble.font_scale_override.unwrap_or(1.0).clamp(0.4, 2.5);
-        let palette = choose_text_palette(&canvas, bubble);
-        let orig_char_px = estimate_source_char_size(bubble);
-        let canvas_dims = canvas.dimensions();
+        texts.push(BubbleText::new(
+            bubble,
+            text,
+            canvas_dims,
+            font_ref,
+            &mut ctx,
+        ));
+    }
 
-        match orientation {
-            TextOrientation::Vertical => {
-                draw_vertical_bubble(
-                    &mut canvas,
-                    bubble,
-                    canvas_dims,
-                    orig_char_px,
-                    text,
-                    font_ref,
-                    &mut ctx,
-                    scale_mul,
-                    palette,
-                );
-            }
-            TextOrientation::Horizontal => {
-                draw_horizontal_bubble(
-                    &mut canvas,
-                    bubble,
-                    canvas_dims,
-                    orig_char_px,
-                    text,
-                    font_ref,
-                    &mut ctx,
-                    scale_mul,
-                    palette,
-                );
-            }
+    resolve_collisions(&mut texts, canvas_dims, font_ref, &mut ctx);
+
+    for text in texts {
+        let palette = choose_text_palette(&canvas, text.bubble);
+        for glyph in text.layout.glyphs {
+            glyph.draw(&mut canvas, palette);
         }
     }
 
@@ -211,6 +195,179 @@ const VERTICAL_CELL_H_FACTOR: f32 = 1.02;
 const VERTICAL_COL_STEP_FACTOR: f32 = 1.12;
 const HORIZONTAL_CHAR_STEP_FACTOR: f32 = 1.00;
 const HORIZONTAL_LINE_STEP_FACTOR: f32 = 1.14;
+const MIN_FONT_SIZE: f32 = 11.0;
+const COLLISION_SCALE_STEP: f32 = 0.95;
+
+fn resolve_collisions(
+    texts: &mut [BubbleText<'_>],
+    canvas_dims: (u32, u32),
+    font: FontRef<'_>,
+    ctx: &mut ScaleContext,
+) {
+    let page = Rect::new(0.0, 0.0, canvas_dims.0 as f32, canvas_dims.1 as f32);
+    let mut candidates: Vec<Option<TextLayout>> = (0..texts.len()).map(|_| None).collect();
+    let mut collisions = collision_pairs(texts, &candidates, &page);
+    let mut affected = vec![false; texts.len()];
+    let mut shrink = false;
+
+    while !collisions.is_empty() {
+        affected.fill(false);
+        for &(left, right) in &collisions {
+            affected[left] = true;
+            affected[right] = true;
+        }
+
+        let mut size_changed = false;
+        for (index, text) in texts.iter_mut().enumerate() {
+            if !affected[index] {
+                continue;
+            }
+            if shrink {
+                if text.font_size <= MIN_FONT_SIZE {
+                    continue;
+                }
+                text.font_size = (text.font_size * COLLISION_SCALE_STEP).max(MIN_FONT_SIZE);
+                size_changed = true;
+            }
+            candidates[index] = text.try_relayout(shrink, font, ctx);
+        }
+        if shrink && !size_changed {
+            break;
+        }
+
+        // Try both sides together. Discard moves that introduce a conflict with another bubble.
+        loop {
+            let next = collision_pairs(texts, &candidates, &page);
+            let mut rejected = false;
+            for &(left, right) in &next {
+                if collisions.binary_search(&(left, right)).is_err() {
+                    rejected |= candidates[left].take().is_some();
+                    rejected |= candidates[right].take().is_some();
+                }
+            }
+            if !rejected {
+                collisions = next;
+                break;
+            }
+        }
+
+        for (text, candidate) in texts.iter_mut().zip(&mut candidates) {
+            if let Some(layout) = candidate.take() {
+                text.layout = layout;
+            }
+        }
+        shrink = true;
+    }
+}
+
+fn collision_pairs(
+    texts: &[BubbleText<'_>],
+    candidates: &[Option<TextLayout>],
+    page: &Rect,
+) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (left, text) in texts.iter().enumerate() {
+        if text.bubble.kind != BubbleKind::Speech {
+            continue;
+        }
+        let layout = candidates[left].as_ref().unwrap_or(&text.layout);
+        for (right, other) in texts.iter().enumerate().skip(left + 1) {
+            if other.bubble.kind != BubbleKind::Speech {
+                continue;
+            }
+            let other_layout = candidates[right].as_ref().unwrap_or(&other.layout);
+            if layout.overlaps(other_layout, page) {
+                pairs.push((left, right));
+            }
+        }
+    }
+    pairs
+}
+
+#[derive(Default)]
+struct TextLayout {
+    glyphs: Vec<PositionedGlyph>,
+    bounds: Option<Rect>,
+    occupied: Vec<Rect>,
+}
+
+impl TextLayout {
+    fn finish_run(&mut self, first_glyph: usize, orientation: TextOrientation) {
+        let Some(run) = self.glyphs[first_glyph..]
+            .iter()
+            .map(|glyph| glyph.bounds)
+            .reduce(union)
+        else {
+            return;
+        };
+        if let Some(prev) = self.occupied.last() {
+            // Between adjacent columns (or lines), shared rows (or columns) are also occupied.
+            // This catches interleaving without filling the empty corners of the whole text block.
+            let band = match orientation {
+                TextOrientation::Vertical => Rect::new(
+                    run.x.min(prev.x),
+                    run.y.max(prev.y),
+                    run.right().max(prev.right()) - run.x.min(prev.x),
+                    run.bottom().min(prev.bottom()) - run.y.max(prev.y),
+                ),
+                TextOrientation::Horizontal => Rect::new(
+                    run.x.max(prev.x),
+                    run.y.min(prev.y),
+                    run.right().min(prev.right()) - run.x.max(prev.x),
+                    run.bottom().max(prev.bottom()) - run.y.min(prev.y),
+                ),
+            };
+            if band.area() > 0.0 {
+                self.occupied.push(band);
+            }
+        }
+        self.occupied.push(run);
+        self.bounds = Some(self.bounds.map_or(run, |bounds| union(bounds, run)));
+    }
+
+    fn overlaps(&self, other: &Self, page: &Rect) -> bool {
+        let (Some(bounds), Some(other_bounds)) = (self.bounds, other.bounds) else {
+            return false;
+        };
+        if bounds.intersection_area(&other_bounds) == 0.0 {
+            return false;
+        }
+        self.occupied.iter().any(|left| {
+            other.occupied.iter().any(|right| {
+                left.x.max(right.x).max(page.x) < left.right().min(right.right()).min(page.right())
+                    && left.y.max(right.y).max(page.y)
+                        < left.bottom().min(right.bottom()).min(page.bottom())
+            })
+        })
+    }
+}
+
+fn union(left: Rect, right: Rect) -> Rect {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    Rect::new(
+        x,
+        y,
+        left.right().max(right.right()) - x,
+        left.bottom().max(right.bottom()) - y,
+    )
+}
+
+fn source_anchor(bubble: &BubbleRegion) -> Option<Point> {
+    let bounds = bubble
+        .lines
+        .iter()
+        .filter(|line| !line.is_furigana && line.bbox.width >= 6.0 && line.bbox.height >= 6.0)
+        .map(|line| line.bbox)
+        .filter(|line| {
+            bubble.bbox.contains_center_of(line) || bubble.safe_rect.contains_center_of(line)
+        })
+        .reduce(union)?;
+    Some(Point {
+        x: bounds.center_x(),
+        y: bounds.center_y(),
+    })
+}
 
 /// Estimates original Japanese glyph pixel size from Stage 2 detected text lines.
 fn estimate_source_char_size(bubble: &BubbleRegion) -> Option<f32> {
@@ -383,137 +540,258 @@ impl ContourProfile {
         let eff_h = (eff_y1 - eff_y0).max(12.0);
         (eff_y0, eff_h)
     }
+
+    fn contains(&self, rect: &Rect) -> bool {
+        let first = self.spans.partition_point(|span| span.0 < rect.y + 0.5);
+        let mut last_y = rect.y - 1.5;
+        for &(y, left, right) in &self.spans[first.saturating_sub(1)..] {
+            if y - last_y > 2.0 || rect.x < left || rect.right() > right {
+                return false;
+            }
+            if y >= rect.bottom() - 0.5 {
+                return true;
+            }
+            last_y = y;
+        }
+        false
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_vertical_bubble(
-    canvas: &mut RgbaImage,
-    bubble: &BubbleRegion,
-    canvas_dims: (u32, u32),
-    orig_char_px: Option<f32>,
-    text: &str,
-    font: FontRef<'_>,
-    ctx: &mut ScaleContext,
-    scale_mul: f32,
-    palette: TextPalette,
-) {
-    let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
-    if chars.is_empty() {
-        return;
-    }
+struct BubbleText<'a> {
+    bubble: &'a BubbleRegion,
+    chars: Vec<char>,
+    orientation: TextOrientation,
+    contour: Option<ContourProfile>,
+    avail_l: f32,
+    avail_r: f32,
+    base_font_size: f32,
+    // The size being tried can be smaller than the last layout that fit the bubble.
+    font_size: f32,
+    layout: TextLayout,
+}
 
-    let box_rect = &bubble.safe_rect;
-    let contour_profile = ContourProfile::from_bubble(bubble);
-    let (avail_l, avail_r) = contour_profile
-        .as_ref()
-        .map_or((box_rect.x, box_rect.right()), |p| p.core_horizontal_bounds(box_rect));
-    let avail_w = (avail_r - avail_l).max(box_rect.width);
-    let avail_cx = (avail_l + avail_r) * 0.5;
-
-    let base_font_size = choose_vertical_font_size(
-        box_rect,
-        avail_l,
-        avail_w,
-        avail_cx,
-        contour_profile.as_ref(),
-        canvas_dims,
-        orig_char_px,
-        &chars,
-    );
-    let cell_h_solve = (base_font_size * VERTICAL_CELL_H_FACTOR).max(12.0);
-    let (_, center_h) = contour_profile
-        .as_ref()
-        .map_or((box_rect.y, box_rect.height), |p| {
-            p.column_y_span(avail_cx, base_font_size * 0.45, box_rect)
-        });
-    let max_rows = ((center_h / cell_h_solve).floor() as usize).max(1);
-    let columns = split_balanced_columns(&chars, max_rows);
-
-    let font_size = base_font_size * scale_mul;
-    let cell_h = (font_size * VERTICAL_CELL_H_FACTOR).max(12.0);
-    let col_step = (font_size * VERTICAL_COL_STEP_FACTOR).max(13.0);
-
-    let total_w = columns.len() as f32 * col_step;
-    // Start centered horizontally inside usable contour width, reading right-to-left.
-    let group_right = (avail_cx + total_w * 0.5).min(avail_r);
-
-    for (col_idx, col_chars) in columns.iter().enumerate() {
-        let col_cx = group_right - (col_idx as f32 + 0.5) * col_step;
-        let (col_box_y, col_box_h) = contour_profile
+impl<'a> BubbleText<'a> {
+    fn new(
+        bubble: &'a BubbleRegion,
+        text: &str,
+        canvas_dims: (u32, u32),
+        font: FontRef<'_>,
+        ctx: &mut ScaleContext,
+    ) -> Self {
+        let chars: Vec<char> = text.chars().filter(|&ch| ch != '\r').collect();
+        let orientation = bubble
+            .layout_override
+            .unwrap_or_else(|| bubble.inferred_orientation());
+        let scale_mul = bubble.font_scale_override.unwrap_or(1.0).clamp(0.4, 2.5);
+        let contour = ContourProfile::from_bubble(bubble);
+        let safe_rect = &bubble.safe_rect;
+        let (avail_l, avail_r) = contour
             .as_ref()
-            .map_or((box_rect.y, box_rect.height), |p| {
-                p.column_y_span(col_cx, base_font_size * 0.45, box_rect)
+            .map_or((safe_rect.x, safe_rect.right()), |p| {
+                p.core_horizontal_bounds(safe_rect)
             });
-        let col_h = col_chars.len() as f32 * cell_h;
-        let start_y = col_box_y + ((col_box_h - col_h).max(0.0)) * 0.5;
+        let avail_w = (avail_r - avail_l).max(safe_rect.width);
+        let orig_char_px = estimate_source_char_size(bubble);
+        let base_font_size = match orientation {
+            TextOrientation::Vertical => choose_vertical_font_size(
+                safe_rect,
+                avail_l,
+                avail_w,
+                (avail_l + avail_r) * 0.5,
+                contour.as_ref(),
+                canvas_dims,
+                orig_char_px,
+                &chars,
+            ),
+            TextOrientation::Horizontal => {
+                choose_horizontal_font_size(safe_rect, avail_w, canvas_dims, orig_char_px, &chars)
+            }
+        };
+        let mut text = Self {
+            bubble,
+            chars,
+            orientation,
+            contour,
+            avail_l,
+            avail_r,
+            base_font_size,
+            font_size: base_font_size * scale_mul,
+            layout: TextLayout::default(),
+        };
+        text.layout = text.layout_at(base_font_size, None, font, ctx);
+        text
+    }
 
-        for (row_idx, &ch) in col_chars.iter().enumerate() {
-            let cy = start_y + (row_idx as f32 + 0.5) * cell_h;
-            let mapped = map_vertical_char(ch);
-            let rotate_90 = needs_vertical_rotation(mapped);
-            let (dx, dy) = vertical_punct_offset(mapped, font_size);
-            draw_glyph_centered(
-                canvas,
-                font,
-                ctx,
-                mapped,
-                font_size,
-                col_cx + dx,
-                cy + dy,
-                rotate_90,
-                palette,
-            );
+    fn try_relayout(
+        &self,
+        shrink: bool,
+        font: FontRef<'_>,
+        ctx: &mut ScaleContext,
+    ) -> Option<TextLayout> {
+        let wrap_size = if shrink {
+            self.base_font_size.min(self.font_size)
+        } else {
+            self.base_font_size
+        };
+        if let Some(anchor) = source_anchor(self.bubble) {
+            let anchored = self.layout_at(wrap_size, Some(anchor), font, ctx);
+            if self.fits(&anchored) {
+                return Some(anchored);
+            }
         }
+        if shrink {
+            let centered = self.layout_at(wrap_size, None, font, ctx);
+            if self.fits(&centered) {
+                return Some(centered);
+            }
+        }
+        None
+    }
+
+    fn fits(&self, layout: &TextLayout) -> bool {
+        let safe = &self.bubble.safe_rect;
+        layout.glyphs.len() == self.layout.glyphs.len()
+            && layout.glyphs.iter().all(|glyph| {
+                let rect = &glyph.bounds;
+                (rect.x >= safe.x
+                    && rect.y >= safe.y
+                    && rect.right() <= safe.right()
+                    && rect.bottom() <= safe.bottom())
+                    || self
+                        .contour
+                        .as_ref()
+                        .is_some_and(|contour| contour.contains(rect))
+            })
+    }
+
+    fn layout_at(
+        &self,
+        wrap_size: f32,
+        anchor: Option<Point>,
+        font: FontRef<'_>,
+        ctx: &mut ScaleContext,
+    ) -> TextLayout {
+        match self.orientation {
+            TextOrientation::Vertical => self.layout_vertical(wrap_size, anchor, font, ctx),
+            TextOrientation::Horizontal => self.layout_horizontal(wrap_size, anchor, font, ctx),
+        }
+    }
+
+    fn layout_vertical(
+        &self,
+        wrap_size: f32,
+        anchor: Option<Point>,
+        font: FontRef<'_>,
+        ctx: &mut ScaleContext,
+    ) -> TextLayout {
+        let safe = &self.bubble.safe_rect;
+        let avail_cx = (self.avail_l + self.avail_r) * 0.5;
+        let cell_h_solve = (wrap_size * VERTICAL_CELL_H_FACTOR).max(12.0);
+        let (_, center_h) = self.contour.as_ref().map_or((safe.y, safe.height), |p| {
+            p.column_y_span(avail_cx, wrap_size * 0.45, safe)
+        });
+        let max_rows = ((center_h / cell_h_solve).floor() as usize).max(1);
+        let columns = split_balanced_columns(&self.chars, max_rows);
+
+        let font_size = self.font_size;
+        let cell_h = (font_size * VERTICAL_CELL_H_FACTOR).max(12.0);
+        let col_step = (font_size * VERTICAL_COL_STEP_FACTOR).max(13.0);
+        let total_w = columns.len() as f32 * col_step;
+        let group_right = anchor.map_or_else(
+            || (avail_cx + total_w * 0.5).min(self.avail_r),
+            |anchor| {
+                (anchored_start(anchor.x, total_w, self.avail_l, self.avail_r - self.avail_l)
+                    + total_w)
+                    .min(self.avail_r)
+            },
+        );
+        let half_glyph_width = wrap_size * 0.45;
+        let mut layout = TextLayout::default();
+
+        for (col_idx, col_chars) in columns.iter().enumerate() {
+            let col_cx = group_right - (col_idx as f32 + 0.5) * col_step;
+            let (col_box_y, col_box_h) = self.contour.as_ref().map_or((safe.y, safe.height), |p| {
+                p.column_y_span(col_cx, half_glyph_width, safe)
+            });
+            let col_h = col_chars.len() as f32 * cell_h;
+            let start_y = anchor.map_or_else(
+                || col_box_y + ((col_box_h - col_h).max(0.0)) * 0.5,
+                |anchor| anchored_start(anchor.y, col_h, col_box_y, col_box_h),
+            );
+            let first_glyph = layout.glyphs.len();
+
+            for (row_idx, &ch) in col_chars.iter().enumerate() {
+                let cy = start_y + (row_idx as f32 + 0.5) * cell_h;
+                let mapped = map_vertical_char(ch);
+                let (dx, dy) = vertical_punct_offset(mapped, font_size);
+                layout.glyphs.extend(rasterize_glyph(
+                    font,
+                    ctx,
+                    mapped,
+                    font_size,
+                    Point {
+                        x: col_cx + dx,
+                        y: cy + dy,
+                    },
+                    needs_vertical_rotation(mapped),
+                ));
+            }
+            layout.finish_run(first_glyph, self.orientation);
+        }
+        layout
+    }
+
+    fn layout_horizontal(
+        &self,
+        wrap_size: f32,
+        anchor: Option<Point>,
+        font: FontRef<'_>,
+        ctx: &mut ScaleContext,
+    ) -> TextLayout {
+        let safe = &self.bubble.safe_rect;
+        let avail_w = (self.avail_r - self.avail_l).max(safe.width);
+        let char_step_solve = (wrap_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
+        let max_cols = ((avail_w / char_step_solve).floor() as usize).max(1);
+        let lines = split_balanced_columns(&self.chars, max_cols);
+
+        let font_size = self.font_size;
+        let char_step = (font_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
+        let line_step = (font_size * HORIZONTAL_LINE_STEP_FACTOR).max(13.0);
+        let total_h = lines.len() as f32 * line_step;
+        let start_y = anchor.map_or_else(
+            || safe.y + ((safe.height - total_h).max(0.0)) * 0.5,
+            |anchor| anchored_start(anchor.y, total_h, safe.y, safe.height),
+        );
+        let mut layout = TextLayout::default();
+
+        for (line_idx, line_chars) in lines.iter().enumerate() {
+            let cy = start_y + (line_idx as f32 + 0.5) * line_step;
+            let line_w = line_chars.len() as f32 * char_step;
+            let start_x = anchor.map_or_else(
+                || self.avail_l + ((avail_w - line_w).max(0.0)) * 0.5,
+                |anchor| anchored_start(anchor.x, line_w, self.avail_l, avail_w),
+            );
+            let first_glyph = layout.glyphs.len();
+
+            for (col_idx, &ch) in line_chars.iter().enumerate() {
+                let cx = start_x + (col_idx as f32 + 0.5) * char_step;
+                layout.glyphs.extend(rasterize_glyph(
+                    font,
+                    ctx,
+                    ch,
+                    font_size,
+                    Point { x: cx, y: cy },
+                    false,
+                ));
+            }
+            layout.finish_run(first_glyph, self.orientation);
+        }
+        layout
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_horizontal_bubble(
-    canvas: &mut RgbaImage,
-    bubble: &BubbleRegion,
-    canvas_dims: (u32, u32),
-    orig_char_px: Option<f32>,
-    text: &str,
-    font: FontRef<'_>,
-    ctx: &mut ScaleContext,
-    scale_mul: f32,
-    palette: TextPalette,
-) {
-    let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
-    if chars.is_empty() {
-        return;
-    }
-
-    let box_rect = &bubble.safe_rect;
-    let contour_profile = ContourProfile::from_bubble(bubble);
-    let (avail_l, avail_r) = contour_profile
-        .as_ref()
-        .map_or((box_rect.x, box_rect.right()), |p| p.core_horizontal_bounds(box_rect));
-    let avail_w = (avail_r - avail_l).max(box_rect.width);
-
-    let base_font_size =
-        choose_horizontal_font_size(box_rect, avail_w, canvas_dims, orig_char_px, &chars);
-    let char_step_solve = (base_font_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
-    let max_cols = ((avail_w / char_step_solve).floor() as usize).max(1);
-    let lines = split_balanced_columns(&chars, max_cols);
-
-    let font_size = base_font_size * scale_mul;
-    let char_step = (font_size * HORIZONTAL_CHAR_STEP_FACTOR).max(11.0);
-    let line_step = (font_size * HORIZONTAL_LINE_STEP_FACTOR).max(13.0);
-
-    let total_h = lines.len() as f32 * line_step;
-    let start_y = box_rect.y + ((box_rect.height - total_h).max(0.0)) * 0.5;
-
-    for (line_idx, line_chars) in lines.iter().enumerate() {
-        let cy = start_y + (line_idx as f32 + 0.5) * line_step;
-        let line_w = line_chars.len() as f32 * char_step;
-        let start_x = avail_l + ((avail_w - line_w).max(0.0)) * 0.5;
-
-        for (col_idx, &ch) in line_chars.iter().enumerate() {
-            let cx = start_x + (col_idx as f32 + 0.5) * char_step;
-            draw_glyph_centered(canvas, font, ctx, ch, font_size, cx, cy, false, palette);
-        }
-    }
+fn anchored_start(center: f32, extent: f32, start: f32, available: f32) -> f32 {
+    (center - extent * 0.5).clamp(start, start + (available - extent).max(0.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,7 +807,9 @@ fn choose_vertical_font_size(
 ) -> f32 {
     let page_scale = (canvas_dims.0.min(canvas_dims.1) as f32 / 850.0).clamp(0.75, 4.0);
     let non_ws_count = chars.iter().filter(|c| !c.is_whitespace()).count().max(1);
-    let core_h = contour.map_or(box_rect.height, |p| p.column_y_span(avail_cx, 10.0, box_rect).1);
+    let core_h = contour.map_or(box_rect.height, |p| {
+        p.column_y_span(avail_cx, 10.0, box_rect).1
+    });
     let geo_cap = (avail_w / VERTICAL_COL_STEP_FACTOR).min(core_h / VERTICAL_CELL_H_FACTOR);
     let max_size = match orig_char_px {
         Some(orig) => {
@@ -546,7 +826,7 @@ fn choose_vertical_font_size(
 
     let avail_r = avail_l + avail_w;
     let mut size = max_size;
-    while size > 11.0 {
+    while size > MIN_FONT_SIZE {
         let cell_h = size * VERTICAL_CELL_H_FACTOR;
         let col_step = size * VERTICAL_COL_STEP_FACTOR;
         let (_, center_h) = contour.map_or((box_rect.y, box_rect.height), |p| {
@@ -570,7 +850,7 @@ fn choose_vertical_font_size(
         }
         size -= 0.75;
     }
-    11.0
+    MIN_FONT_SIZE
 }
 
 fn choose_horizontal_font_size(
@@ -582,7 +862,8 @@ fn choose_horizontal_font_size(
 ) -> f32 {
     let page_scale = (canvas_dims.0.min(canvas_dims.1) as f32 / 850.0).clamp(0.75, 4.0);
     let non_ws_count = chars.iter().filter(|c| !c.is_whitespace()).count().max(1);
-    let geo_cap = (box_rect.height / HORIZONTAL_LINE_STEP_FACTOR).min(avail_w / HORIZONTAL_CHAR_STEP_FACTOR);
+    let geo_cap =
+        (box_rect.height / HORIZONTAL_LINE_STEP_FACTOR).min(avail_w / HORIZONTAL_CHAR_STEP_FACTOR);
     let max_size = match orig_char_px {
         Some(orig) => {
             let target_cap = (orig * 1.32).max(18.0 * page_scale);
@@ -597,7 +878,7 @@ fn choose_horizontal_font_size(
     };
 
     let mut size = max_size;
-    while size > 11.0 {
+    while size > MIN_FONT_SIZE {
         let char_step = size * HORIZONTAL_CHAR_STEP_FACTOR;
         let line_step = size * HORIZONTAL_LINE_STEP_FACTOR;
         let max_cols = ((avail_w / char_step).floor() as usize).max(1);
@@ -610,7 +891,7 @@ fn choose_horizontal_font_size(
         }
         size -= 0.75;
     }
-    11.0
+    MIN_FONT_SIZE
 }
 
 fn split_balanced_columns(chars: &[char], max_per_col: usize) -> Vec<Vec<char>> {
@@ -635,7 +916,9 @@ fn split_balanced_columns(chars: &[char], max_per_col: usize) -> Vec<Vec<char>> 
                 break;
             }
             let remaining_cols = rem.div_ceil(max_per_col).max(2);
-            let min_len = rem.saturating_sub((remaining_cols - 1) * max_per_col).max(1);
+            let min_len = rem
+                .saturating_sub((remaining_cols - 1) * max_per_col)
+                .max(1);
             let max_len = max_per_col.min(rem - 1);
             let ideal_len = rem.div_ceil(remaining_cols).clamp(min_len, max_len);
 
@@ -738,100 +1021,87 @@ fn vertical_punct_offset(ch: char, font_size: f32) -> (f32, f32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph_centered(
-    canvas: &mut RgbaImage,
+struct PositionedGlyph {
+    image: Image,
+    bounds: Rect,
+    rotate_90: bool,
+}
+
+fn rasterize_glyph(
     font: FontRef<'_>,
     ctx: &mut ScaleContext,
     ch: char,
     size: f32,
-    cx: f32,
-    cy: f32,
+    center: Point,
     rotate_90: bool,
-    palette: TextPalette,
-) {
+) -> Option<PositionedGlyph> {
     if ch.is_whitespace() {
-        return;
+        return None;
     }
     let gid = font.charmap().map(ch);
     let mut scaler = ctx.builder(font).size(size).build();
-    let Some(img) = Render::new(&[Source::Outline]).render(&mut scaler, gid) else {
-        return;
-    };
-    if img.content != Content::Mask || img.placement.width == 0 || img.placement.height == 0 {
-        return;
+    let image = Render::new(&[Source::Outline]).render(&mut scaler, gid)?;
+    let width = image.placement.width as f32;
+    let height = image.placement.height as f32;
+    if image.content != Content::Mask || width == 0.0 || height == 0.0 {
+        return None;
     }
+    let (draw_w, draw_h) = if rotate_90 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let origin_x = (center.x - draw_w * 0.5).round() as i32;
+    let origin_y = (center.y - draw_h * 0.5).round() as i32;
+    Some(PositionedGlyph {
+        image,
+        bounds: Rect::new(origin_x as f32, origin_y as f32, draw_w, draw_h),
+        rotate_90,
+    })
+}
 
-    let gw = img.placement.width as i32;
-    let gh = img.placement.height as i32;
-    let (draw_w, draw_h) = if rotate_90 { (gh, gw) } else { (gw, gh) };
-    let origin_x = (cx - draw_w as f32 * 0.5).round() as i32;
-    let origin_y = (cy - draw_h as f32 * 0.5).round() as i32;
-
-    if palette.draw_halo {
-        for dy in -2i32..=2 {
-            for dx in -2i32..=2 {
-                if dx * dx + dy * dy <= 5 {
-                    blit_mask(
-                        canvas,
-                        &img.data,
-                        gw,
-                        gh,
-                        origin_x + dx,
-                        origin_y + dy,
-                        rotate_90,
-                        palette.halo,
-                    );
+impl PositionedGlyph {
+    fn draw(&self, canvas: &mut RgbaImage, palette: TextPalette) {
+        if palette.draw_halo {
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if dx * dx + dy * dy <= 5 {
+                        self.blit_mask(canvas, dx, dy, palette.halo);
+                    }
                 }
             }
         }
+        self.blit_mask(canvas, 0, 0, palette.fg);
     }
 
-    blit_mask(
-        canvas,
-        &img.data,
-        gw,
-        gh,
-        origin_x,
-        origin_y,
-        rotate_90,
-        palette.fg,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blit_mask(
-    canvas: &mut RgbaImage,
-    mask: &[u8],
-    gw: i32,
-    gh: i32,
-    origin_x: i32,
-    origin_y: i32,
-    rotate_90: bool,
-    rgb: [u8; 3],
-) {
-    let (cw, ch) = canvas.dimensions();
-    for sy in 0..gh {
-        for sx in 0..gw {
-            let alpha = mask[(sy * gw + sx) as usize];
-            if alpha == 0 {
-                continue;
+    fn blit_mask(&self, canvas: &mut RgbaImage, dx: i32, dy: i32, rgb: [u8; 3]) {
+        let origin_x = self.bounds.x as i32 + dx;
+        let origin_y = self.bounds.y as i32 + dy;
+        let gw = self.image.placement.width as i32;
+        let gh = self.image.placement.height as i32;
+        let (cw, ch) = canvas.dimensions();
+        for sy in 0..gh {
+            for sx in 0..gw {
+                let alpha = self.image.data[(sy * gw + sx) as usize];
+                if alpha == 0 {
+                    continue;
+                }
+                let (tx, ty) = if self.rotate_90 {
+                    (origin_x + (gh - 1 - sy), origin_y + sx)
+                } else {
+                    (origin_x + sx, origin_y + sy)
+                };
+                if tx < 0 || ty < 0 || tx >= cw as i32 || ty >= ch as i32 {
+                    continue;
+                }
+                let dst = canvas.get_pixel_mut(tx as u32, ty as u32);
+                let a = f32::from(alpha) / 255.0;
+                let inv = 1.0 - a;
+                let r = (f32::from(rgb[0]) * a + f32::from(dst[0]) * inv).round() as u8;
+                let g = (f32::from(rgb[1]) * a + f32::from(dst[1]) * inv).round() as u8;
+                let b = (f32::from(rgb[2]) * a + f32::from(dst[2]) * inv).round() as u8;
+                *dst = Rgba([r, g, b, 255]);
             }
-            let (tx, ty) = if rotate_90 {
-                (origin_x + (gh - 1 - sy), origin_y + sx)
-            } else {
-                (origin_x + sx, origin_y + sy)
-            };
-            if tx < 0 || ty < 0 || tx >= cw as i32 || ty >= ch as i32 {
-                continue;
-            }
-            let dst = canvas.get_pixel_mut(tx as u32, ty as u32);
-            let a = f32::from(alpha) / 255.0;
-            let inv = 1.0 - a;
-            let r = (f32::from(rgb[0]) * a + f32::from(dst[0]) * inv).round() as u8;
-            let g = (f32::from(rgb[1]) * a + f32::from(dst[1]) * inv).round() as u8;
-            let b = (f32::from(rgb[2]) * a + f32::from(dst[2]) * inv).round() as u8;
-            *dst = Rgba([r, g, b, 255]);
         }
     }
 }
