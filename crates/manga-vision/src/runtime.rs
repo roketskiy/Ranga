@@ -46,7 +46,10 @@ impl ModelPaths {
 }
 
 /// Ensures all required vision models exist under `models_dir` and match manifest expectations.
-pub fn ensure_models(models_dir: &Path, proxy_url: Option<&str>) -> Result<ModelPaths, VisionError> {
+pub fn ensure_models(
+    models_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<ModelPaths, VisionError> {
     std::fs::create_dir_all(models_dir).map_err(|source| VisionError::Io {
         path: models_dir.to_path_buf(),
         source,
@@ -104,9 +107,7 @@ pub fn init_ort_env(models_dir: &Path) -> Result<Environment, VisionError> {
             }
         }
     }
-    let env = ort::init_from(&dylib)?
-        .with_name("ranga-vision")
-        .build()?;
+    let env = ort::init_from(&dylib)?.with_name("ranga-vision").build()?;
     eprintln!("ONNX Runtime: {}", dylib.display());
     *guard = Some(env.clone());
     Ok(env)
@@ -163,15 +164,14 @@ pub fn build_session(env: &Environment, model_path: &Path) -> Result<Session, Vi
         }
         let mut builder = new_builder()?;
         if name == "directml" {
-            builder = builder.with_memory_pattern(false).map_err(ort::Error::from)?;
+            builder = builder
+                .with_memory_pattern(false)
+                .map_err(ort::Error::from)?;
         }
         match provider.register(&mut builder) {
             Ok(()) => {
                 let session = builder.commit_from_file(model_path)?;
-                eprintln!(
-                    "ONNX Runtime [{model}]: {} (GPU required)",
-                    provider.name()
-                );
+                eprintln!("ONNX Runtime [{model}]: {} (GPU required)", provider.name());
                 return Ok(session);
             }
             Err(err) => {
@@ -217,7 +217,12 @@ fn find_ort_dylib(models_dir: &Path) -> Result<PathBuf, VisionError> {
         for dir in exe.ancestors().skip(1).take(4) {
             #[cfg(target_os = "windows")]
             if std::env::var("RANGA_ORT_EP").as_deref() != Ok("directml") {
-                candidates.push(dir.join("models").join("runtime").join("cuda").join(lib_name));
+                candidates.push(
+                    dir.join("models")
+                        .join("runtime")
+                        .join("cuda")
+                        .join(lib_name),
+                );
             }
             candidates.push(dir.join("models").join("runtime").join(lib_name));
             candidates.push(dir.join("runtime").join(lib_name));

@@ -282,9 +282,7 @@ where
             std::thread::spawn(move || -> Result<(), PipelineError> {
                 loop {
                     let job = {
-                        let guard = rx
-                            .lock()
-                            .map_err(|_| PipelineError::OcrWorkerPanicked)?;
+                        let guard = rx.lock().map_err(|_| PipelineError::OcrWorkerPanicked)?;
                         guard.recv()
                     };
                     match job {
@@ -367,7 +365,14 @@ where
                 let overlay2 = manga_vision::render_detection_overlay(&img, &page.bubbles);
                 let overlay_path = stage_dir.join(format!("page_{idx:04}_overlay.png"));
                 page.overlay_image_path = Some(overlay_path.clone());
-                emit_with_preview(idx, total_pages, page, overlay2.clone(), started.elapsed(), &mut on_progress);
+                emit_with_preview(
+                    idx,
+                    total_pages,
+                    page,
+                    overlay2.clone(),
+                    started.elapsed(),
+                    &mut on_progress,
+                );
                 disk_tx
                     .send(DiskWriteJob::RgbaPng {
                         path: overlay_path,
@@ -396,11 +401,12 @@ where
                     chunk_imgs.push(image::open(&page.source_image_path)?);
                 }
                 {
-                    let mut batch: Vec<(&DynamicImage, &mut [manga_core::BubbleRegion])> = chunk_imgs
-                        .iter()
-                        .zip(project.pages[chunk_start..chunk_end].iter_mut())
-                        .map(|(img, page)| (img, page.bubbles.as_mut_slice()))
-                        .collect();
+                    let mut batch: Vec<(&DynamicImage, &mut [manga_core::BubbleRegion])> =
+                        chunk_imgs
+                            .iter()
+                            .zip(project.pages[chunk_start..chunk_end].iter_mut())
+                            .map(|(img, page)| (img, page.bubbles.as_mut_slice()))
+                            .collect();
                     manga_vision::recognize_pages_ocr_with_sessions(&mut ocr_sessions, &mut batch)?;
                 }
                 // OCR runs in page chunks; attribute the chunk wall time evenly per page.
@@ -427,12 +433,7 @@ where
         {
             let mut inpaint_session =
                 manga_vision::InpaintSession::new(&ort_env, &models, config.enable_lama_inpainting);
-            for (idx, (page, masks)) in project
-                .pages
-                .iter_mut()
-                .zip(page_masks)
-                .enumerate()
-            {
+            for (idx, (page, masks)) in project.pages.iter_mut().zip(page_masks).enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(PipelineError::Cancelled);
                 }
@@ -463,7 +464,14 @@ where
                     inpainted_rgb.save(&inpaint_path)?;
                     inpainted_cache.push(None);
                 }
-                emit_with_preview(idx, total_pages, page, inpaint_rgba, started.elapsed(), &mut on_progress);
+                emit_with_preview(
+                    idx,
+                    total_pages,
+                    page,
+                    inpaint_rgba,
+                    started.elapsed(),
+                    &mut on_progress,
+                );
             }
         }
 
@@ -471,12 +479,7 @@ where
         let _llama_guard = start_local_server_if_needed(&config)?;
         let mut prev_context = String::new();
 
-        for (idx, (page, cached_rgb)) in project
-            .pages
-            .iter_mut()
-            .zip(inpainted_cache)
-            .enumerate()
-        {
+        for (idx, (page, cached_rgb)) in project.pages.iter_mut().zip(inpainted_cache).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(PipelineError::Cancelled);
             }
@@ -520,19 +523,24 @@ where
             };
             let mut effective_bubbles = page.bubbles.clone();
             for b in &mut effective_bubbles {
-                if b.font_scale_override.is_none() && (config.default_font_scale - 1.0).abs() > 0.01 {
+                if b.font_scale_override.is_none() && (config.default_font_scale - 1.0).abs() > 0.01
+                {
                     b.font_scale_override = Some(config.default_font_scale);
                 }
             }
-            let rendered_rgba = manga_typeset::render_translated_page(
-                &base_img,
-                &effective_bubbles,
-                &font,
-            )?;
+            let rendered_rgba =
+                manga_typeset::render_translated_page(&base_img, &effective_bubbles, &font)?;
             let rendered_path = stage_dir.join(format!("page_{idx:04}_final.png"));
             page.rendered_image_path = Some(rendered_path.clone());
             page.stage = PageStage::TypesetDone;
-            emit_with_preview(idx, total_pages, page, rendered_rgba.clone(), typeset_started.elapsed(), &mut on_progress);
+            emit_with_preview(
+                idx,
+                total_pages,
+                page,
+                rendered_rgba.clone(),
+                typeset_started.elapsed(),
+                &mut on_progress,
+            );
             disk_tx
                 .send(DiskWriteJob::RgbaPng {
                     path: rendered_path,

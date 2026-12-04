@@ -302,7 +302,10 @@ fn encode_bubble_crop_data_url(
     let encoder = PngEncoder::new(Cursor::new(&mut png_bytes));
     encoder.write_image(crop.as_raw(), cw, ch, image::ExtendedColorType::Rgb8)?;
 
-    Ok(format!("data:image/png;base64,{}", encode_base64(&png_bytes)))
+    Ok(format!(
+        "data:image/png;base64,{}",
+        encode_base64(&png_bytes)
+    ))
 }
 
 fn query_ocr_vlm(
@@ -435,7 +438,10 @@ fn ensure_llama_gpu_available(bin: &Path) -> Result<(), VisionError> {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let output = cmd.output().map_err(|err| {
-        VisionError::OcrServer(format!("Failed to probe GPU devices via {}: {err}", bin.display()))
+        VisionError::OcrServer(format!(
+            "Failed to probe GPU devices via {}: {err}",
+            bin.display()
+        ))
     })?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);
@@ -448,7 +454,10 @@ fn ensure_llama_gpu_available(bin: &Path) -> Result<(), VisionError> {
     let devices = String::from_utf8_lossy(&output.stdout);
     let has_gpu = devices.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
-        lower.contains("cuda") || lower.contains("vulkan") || lower.contains("metal") || lower.contains("rocm")
+        lower.contains("cuda")
+            || lower.contains("vulkan")
+            || lower.contains("metal")
+            || lower.contains("rocm")
     });
     if !has_gpu {
         return Err(VisionError::OcrServer(format!(

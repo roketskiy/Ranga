@@ -471,7 +471,9 @@ const fn legacy_v010_runtime_stamp(id: DependencyId) -> Option<&'static str> {
         DependencyId::Cudnn9 => Some("nvidia_cudnn_cu12-9.23.2.1-py3-none-win_amd64.whl|689997647"),
         DependencyId::OrtCuda => Some("onnxruntime_gpu-1.26.0-cp311-cp311-win_amd64.whl|226539455"),
         DependencyId::LlamaCuda => Some("llama-b12843-bin-win-cuda-12.4-x64.zip|371649992"),
-        DependencyId::OrtDirectMl => Some("onnxruntime_directml-1.24.4-cp311-cp311-win_amd64.whl|25106000"),
+        DependencyId::OrtDirectMl => {
+            Some("onnxruntime_directml-1.24.4-cp311-cp311-win_amd64.whl|25106000")
+        }
         DependencyId::LlamaVulkan => Some("llama-b12843-bin-win-vulkan-x64.zip|39399534"),
         _ => None,
     }
@@ -680,7 +682,8 @@ pub fn should_default_include_translation(models_dir: &Path) -> bool {
     if has_translation_history(models_dir, &manifest) {
         return true;
     }
-    let has_existing_vision_or_runtime = has_any_ready_runtime_with_manifest(models_dir, &manifest).is_some()
+    let has_existing_vision_or_runtime = has_any_ready_runtime_with_manifest(models_dir, &manifest)
+        .is_some()
         || !manifest.entries.is_empty()
         || HF_MODEL_SPECS
             .iter()

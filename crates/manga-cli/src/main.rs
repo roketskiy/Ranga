@@ -36,34 +36,60 @@ fn main() -> anyhow::Result<()> {
 fn print_usage() {
     println!("ranga-cli 命令行与分阶段测试接口:");
     println!("  archive-roundtrip <input> <output>");
-    println!("  translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]");
+    println!(
+        "  translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]"
+    );
     println!("  stage-bubbles <image|page.json> <out_dir> [--thresh 0.45] [--no-yolo-seg]");
     println!("  stage-textloc <page.json|image> <out_dir> [--thresh 0.2] [--furigana-ratio 0.52]");
     println!("  stage-ocr <page.json|image> <out_dir>");
     println!("  stage-inpaint <page.json|image> <out_dir> [--no-lama] [--pad 6]");
-    println!("  stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]");
+    println!(
+        "  stage-translate <page.json> <out_dir> [--backend local|remote] [--url URL] [--key KEY] [--model MODEL]"
+    );
     println!("  stage-typeset <page.json> <out_dir> [--scale 1.0] [--font PATH]");
     println!("  deps-check [--models-dir DIR] [--flavor cuda|dml] [--no-translation]");
-    println!("  deps-install [--models-dir DIR] [--flavor cuda|dml] [--no-translation] [--hf-mirror] [--proxy URL]");
+    println!(
+        "  deps-install [--models-dir DIR] [--flavor cuda|dml] [--no-translation] [--hf-mirror] [--proxy URL]"
+    );
 }
 
 fn cmd_archive_roundtrip(args: &[String]) -> anyhow::Result<()> {
-    let input = PathBuf::from(args.first().ok_or_else(|| anyhow::anyhow!("missing input path"))?);
-    let output = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!("missing output path"))?);
-    let work_dir = manga_core::resolve_project_root().join("artifacts").join("cli-work");
+    let input = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing input path"))?,
+    );
+    let output = PathBuf::from(
+        args.get(1)
+            .ok_or_else(|| anyhow::anyhow!("missing output path"))?,
+    );
+    let work_dir = manga_core::resolve_project_root()
+        .join("artifacts")
+        .join("cli-work");
     let pages = manga_core::import_source(&input, &work_dir)?;
     let fmt = ArchiveFormat::from_output_path(&output);
     let written = manga_core::export_pages(&pages, &output, fmt)?;
-    println!("Imported {} pages, exported {} pages to {}", pages.len(), written, output.display());
+    println!(
+        "Imported {} pages, exported {} pages to {}",
+        pages.len(),
+        written,
+        output.display()
+    );
     Ok(())
 }
 
 fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
-    let input = PathBuf::from(args.first().ok_or_else(|| anyhow::anyhow!("missing input path"))?);
-    let output = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!("missing output path"))?);
+    let input = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing input path"))?,
+    );
+    let output = PathBuf::from(
+        args.get(1)
+            .ok_or_else(|| anyhow::anyhow!("missing output path"))?,
+    );
     let remote_url = args.get(2).cloned();
     let remote_key = std::env::var("RANGA_OPENAI_API_KEY").unwrap_or_default();
-    let remote_model = std::env::var("RANGA_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
+    let remote_model =
+        std::env::var("RANGA_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
 
     let stem = input
         .file_stem()
@@ -108,7 +134,10 @@ fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
     project.save_to_file(&work_dir.join("project.json"))?;
     let fmt = ArchiveFormat::from_output_path(&output);
     let written = manga_core::export_pages(&project.pages, &output, fmt)?;
-    println!("Exported {written} translated pages to {}", output.display());
+    println!(
+        "Exported {written} translated pages to {}",
+        output.display()
+    );
     print_page_summary(&project.pages);
     Ok(())
 }
@@ -131,7 +160,10 @@ fn cmd_stage_bubbles(args: &[String]) -> anyhow::Result<()> {
         "[Stage 1 气泡识别] 检测到 {} 个区域 -> JSON: {} | 叠加图: {}",
         page.bubbles.len(),
         out_json.display(),
-        page.overlay_image_path.as_deref().unwrap_or(Path::new("-")).display()
+        page.overlay_image_path
+            .as_deref()
+            .unwrap_or(Path::new("-"))
+            .display()
     );
     for b in &page.bubbles {
         println!(
@@ -179,7 +211,10 @@ fn cmd_stage_textloc(args: &[String]) -> anyhow::Result<()> {
         total_lines,
         furigana_lines,
         out_json.display(),
-        page.overlay_image_path.as_deref().unwrap_or(Path::new("-")).display()
+        page.overlay_image_path
+            .as_deref()
+            .unwrap_or(Path::new("-"))
+            .display()
     );
     for region in &page.bubbles {
         for line in &region.lines {
@@ -203,7 +238,10 @@ fn cmd_stage_ocr(args: &[String]) -> anyhow::Result<()> {
     manga_pipeline::stage_ocr(&mut page, &config)?;
     let out_json = out_dir.join("stage3_ocr.json");
     save_page_json(&page, &out_json)?;
-    println!("[Stage 3 PaddleOCR-VL-manga] 识别完成 -> JSON: {}", out_json.display());
+    println!(
+        "[Stage 3 PaddleOCR-VL-manga] 识别完成 -> JSON: {}",
+        out_json.display()
+    );
     for b in &page.bubbles {
         println!(
             "  #{} [{:?}] JA={:?}",
@@ -232,7 +270,10 @@ fn cmd_stage_inpaint(args: &[String]) -> anyhow::Result<()> {
     println!(
         "[Stage 4 去字修补] 完成 -> JSON: {} | 底图: {}",
         out_json.display(),
-        page.inpainted_image_path.as_deref().unwrap_or(Path::new("-")).display()
+        page.inpainted_image_path
+            .as_deref()
+            .unwrap_or(Path::new("-"))
+            .display()
     );
     Ok(())
 }
@@ -289,14 +330,23 @@ fn cmd_stage_typeset(args: &[String]) -> anyhow::Result<()> {
     println!(
         "[Stage 6 嵌字渲染] 完成 -> JSON: {} | 成图: {}",
         out_json.display(),
-        page.rendered_image_path.as_deref().unwrap_or(Path::new("-")).display()
+        page.rendered_image_path
+            .as_deref()
+            .unwrap_or(Path::new("-"))
+            .display()
     );
     Ok(())
 }
 
 fn parse_io_and_flags(args: &[String]) -> anyhow::Result<(PathBuf, PathBuf, Vec<String>)> {
-    let input = PathBuf::from(args.first().ok_or_else(|| anyhow::anyhow!("missing input path"))?);
-    let out_dir = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!("missing out_dir path"))?);
+    let input = PathBuf::from(
+        args.first()
+            .ok_or_else(|| anyhow::anyhow!("missing input path"))?,
+    );
+    let out_dir = PathBuf::from(
+        args.get(1)
+            .ok_or_else(|| anyhow::anyhow!("missing out_dir path"))?,
+    );
     std::fs::create_dir_all(&out_dir)?;
     let flags = args.get(2..).map(<[String]>::to_vec).unwrap_or_default();
     Ok((input, out_dir, flags))
@@ -313,9 +363,10 @@ fn load_or_init_page(input: &Path) -> anyhow::Result<PageDocument> {
         return Ok(doc);
     }
     let (width, height) = image::image_dimensions(input)?;
-    let name = input
-        .file_name()
-        .map_or_else(|| "page.png".to_string(), |n| n.to_string_lossy().into_owned());
+    let name = input.file_name().map_or_else(
+        || "page.png".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     Ok(PageDocument {
         index: 0,
         name,
@@ -389,7 +440,8 @@ fn parse_deps_opts(args: &[String]) -> (PathBuf, Option<manga_vision::deps::Runt
 
 fn cmd_deps_check(args: &[String]) -> anyhow::Result<()> {
     let (models_dir, flavor_override, include_translation) = parse_deps_opts(args);
-    let report = manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
+    let report =
+        manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
     let needs_setup = manga_vision::deps::needs_initial_setup(&models_dir);
     let default_tr = manga_vision::deps::should_default_include_translation(&models_dir);
     println!(
@@ -419,7 +471,8 @@ fn cmd_deps_check(args: &[String]) -> anyhow::Result<()> {
 
 fn cmd_deps_install(args: &[String]) -> anyhow::Result<()> {
     let (models_dir, flavor_override, include_translation) = parse_deps_opts(args);
-    let initial = manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
+    let initial =
+        manga_vision::deps::inspect_dependencies(&models_dir, flavor_override, include_translation);
     let flavor = flavor_override.unwrap_or(initial.recommended_flavor);
     let hf_policy = if has_flag(args, "--hf-mirror") {
         manga_vision::deps::HfSourcePolicy::PreferMirror

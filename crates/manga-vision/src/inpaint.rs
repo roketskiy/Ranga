@@ -124,7 +124,12 @@ pub fn inpaint_page_with_session(
     {
         match region.inpaint_mode {
             InpaintMode::BubbleSolidFill { rgba } => {
-                paint_solid_bubble(&mut canvas, region, masks.bubble_masks.get(&region.id), rgba);
+                paint_solid_bubble(
+                    &mut canvas,
+                    region,
+                    masks.bubble_masks.get(&region.id),
+                    rgba,
+                );
             }
             InpaintMode::LamaInpaint => {
                 lama_regions.push(region);
@@ -176,7 +181,8 @@ fn estimate_region_bg_rgba(
                 continue;
             }
             let p = canvas.get_pixel(x, y);
-            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
+            let lum =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
             samples.push((lum, [p[0], p[1], p[2]]));
         }
     }
@@ -259,7 +265,8 @@ fn erase_isolated_interior_ink(canvas: &mut RgbImage, mask: &crate::BubbleMask, 
         return;
     }
     let (img_w, img_h) = canvas.dimensions();
-    let fill_lum = ((u16::from(fill[0]) * 77 + u16::from(fill[1]) * 150 + u16::from(fill[2]) * 29) >> 8) as i16;
+    let fill_lum = ((u16::from(fill[0]) * 77 + u16::from(fill[1]) * 150 + u16::from(fill[2]) * 29)
+        >> 8) as i16;
     let total = mw * mh;
     let mut is_ink = vec![false; total];
     let mut keep_border = vec![false; total];
@@ -280,7 +287,8 @@ fn erase_isolated_interior_ink(canvas: &mut RgbImage, mask: &crate::BubbleMask, 
                 continue;
             }
             let p = canvas.get_pixel(px, py);
-            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+            let lum =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
             if (lum - fill_lum).abs() < 45 {
                 continue;
             }
@@ -355,7 +363,11 @@ fn erase_isolated_interior_ink(canvas: &mut RgbImage, mask: &crate::BubbleMask, 
                     }
                     let n_idx = ny as usize * mw + nx as usize;
                     if mask.data[n_idx] != 0 && !keep_border[n_idx] {
-                        canvas.put_pixel(mask.origin_x + nx as u32, mask.origin_y + ny as u32, fill);
+                        canvas.put_pixel(
+                            mask.origin_x + nx as u32,
+                            mask.origin_y + ny as u32,
+                            fill,
+                        );
                     }
                 }
             }
@@ -622,7 +634,8 @@ fn run_lama_roi(
                     small_raw[si + 2] = (o2[oi].clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
             }
-            let full_out = image::imageops::resize(&small_out, crop_w, crop_h, FilterType::Triangle);
+            let full_out =
+                image::imageops::resize(&small_out, crop_w, crop_h, FilterType::Triangle);
             let full_raw = full_out.as_raw();
             for py in 0..crop_h as usize {
                 let m_row = &native_mask[py * crop_w as usize..];

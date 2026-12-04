@@ -135,7 +135,13 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             .w_full()
             .h_full()
             .fill(c.bg_deep)
-            .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(settings))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(build_titlebar(state, k, cx.is_maximized()))
+                    .child(settings),
+            )
             .children(menus);
     }
 
@@ -148,7 +154,13 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             .w_full()
             .h_full()
             .fill(c.bg_deep)
-            .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(setup))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .child(build_titlebar(state, k, cx.is_maximized()))
+                    .child(setup),
+            )
             .children(menus);
     }
 
@@ -160,8 +172,16 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
     let pane_motion = Spring::new(0.28, 0.0);
 
     let split = SplitView::new(main)
-        .sidebar(&state.sidebar_pane, |s: &mut WorkbenchState| &mut s.sidebar_pane, sidebar)
-        .inspector(&state.inspector_pane, |s: &mut WorkbenchState| &mut s.inspector_pane, inspector)
+        .sidebar(
+            &state.sidebar_pane,
+            |s: &mut WorkbenchState| &mut s.sidebar_pane,
+            sidebar,
+        )
+        .inspector(
+            &state.inspector_pane,
+            |s: &mut WorkbenchState| &mut s.inspector_pane,
+            inspector,
+        )
         .toolbar(toolbar)
         .toolbar_in_panel()
         .flat_main(true)
@@ -183,27 +203,41 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
     let mut panes = el().w_full().grow(1.0).min_h(0.0).child(split);
     if state.sidebar_pane.is_open() {
         let width = state.sidebar_pane.width();
-        panes = panes.child(
-            row()
-                .key("sidebar-header")
-                .absolute(0.0, 0.0)
-                .w(width)
-                .h(TOOLBAR_HEIGHT)
-                .px(16.0)
-                .gap(8.0)
-                .center_y()
-                .motion(pane_motion)
-                .child(text("页面").font(k.ty.ui_medium).color(c.text_base))
-                .child(spacer())
-                .child(text(format!("{} 页", state.project.pages.len())).font(k.ty.mono).color(c.text_faint))
-                .child(sidebar_toggle(k, true)),
-        ).child(separator("sidebar-divider", Some(width), None));
+        panes = panes
+            .child(
+                row()
+                    .key("sidebar-header")
+                    .absolute(0.0, 0.0)
+                    .w(width)
+                    .h(TOOLBAR_HEIGHT)
+                    .px(16.0)
+                    .gap(8.0)
+                    .center_y()
+                    .motion(pane_motion)
+                    .child(text("页面").font(k.ty.ui_medium).color(c.text_base))
+                    .child(spacer())
+                    .child(
+                        text(format!("{} 页", state.project.pages.len()))
+                            .font(k.ty.mono)
+                            .color(c.text_faint),
+                    )
+                    .child(sidebar_toggle(k, true)),
+            )
+            .child(separator("sidebar-divider", Some(width), None));
     }
     if state.inspector_pane.is_open() {
-        panes = panes.child(separator("inspector-divider", None, Some(state.inspector_pane.width() - 1.0)));
+        panes = panes.child(separator(
+            "inspector-divider",
+            None,
+            Some(state.inspector_pane.width() - 1.0),
+        ));
     }
 
-    let border_color = if state.drop_hover { c.border_focus } else { Color::TRANSPARENT };
+    let border_color = if state.drop_hover {
+        c.border_focus
+    } else {
+        Color::TRANSPARENT
+    };
     let border_w = if state.drop_hover { 2.0 } else { 0.0 };
 
     append_toast_overlay(state, k, &mut menus);
@@ -221,7 +255,13 @@ pub fn build_view(state: &WorkbenchState, cx: &mut Cx<WorkbenchState>) -> El {
             s.import_dropped_paths(paths);
             tx.instant();
         })
-        .child(col().w_full().h_full().child(build_titlebar(state, k, cx.is_maximized())).child(panes))
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .child(build_titlebar(state, k, cx.is_maximized()))
+                .child(panes),
+        )
         .children(menus)
 }
 
@@ -257,7 +297,11 @@ fn build_titlebar(state: &WorkbenchState, k: &Kit, maximized: bool) -> El {
             .radius(5.0)
             .fill(c.bg_base)
             .border(1.0, c.border_muted)
-            .hover_fill(if close { c.danger.fg.alpha(0.12) } else { c.hover })
+            .hover_fill(if close {
+                c.danger.fg.alpha(0.12)
+            } else {
+                c.hover
+            })
             .press_fill(c.pressed)
             .center()
             .on_press_tx(action)
@@ -305,20 +349,44 @@ fn build_titlebar(state: &WorkbenchState, k: &Kit, maximized: bool) -> El {
         .center_y()
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
-        .child(el().size(24.0, 24.0).pixels_fit(logo, SurfaceFit::Fit).a11y_hidden())
-        .child(text("Ranga · 日漫自动翻译工作台").font(k.ty.ui_medium).color(c.text_base))
+        .child(
+            el().size(24.0, 24.0)
+                .pixels_fit(logo, SurfaceFit::Fit)
+                .a11y_hidden(),
+        )
+        .child(
+            text("Ranga · 日漫自动翻译工作台")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
         .child(spacer());
     if let Some(pill) = update_pill {
         title_row = title_row.child(pill);
     }
     title_row
-        .child(button("window-minimize", "最小化", &oc::MINUS, |_, tx| tx.minimize()))
-        .child(button("window-maximize", maximize_label, maximize_icon, |_, tx| tx.toggle_maximized()))
-        .child(button("window-close", "关闭", &oc::CLOSE, |_, tx| tx.close_window()))
+        .child(button(
+            "window-minimize",
+            "最小化",
+            &oc::MINUS,
+            |_, tx| tx.minimize(),
+        ))
+        .child(button(
+            "window-maximize",
+            maximize_label,
+            maximize_icon,
+            |_, tx| tx.toggle_maximized(),
+        ))
+        .child(button("window-close", "关闭", &oc::CLOSE, |_, tx| {
+            tx.close_window()
+        }))
 }
 
 fn sidebar_toggle(k: &Kit, open: bool) -> El {
-    let label = if open { "隐藏侧边栏" } else { "显示侧边栏" };
+    let label = if open {
+        "隐藏侧边栏"
+    } else {
+        "显示侧边栏"
+    };
     IconButton::new(&shell::SIDEBAR)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
@@ -342,7 +410,10 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .on_close(|s: &mut WorkbenchState| s.preview_menu_open = false)
         .on_choose(|s: &mut WorkbenchState, label, _| {
             s.preview_menu_open = false;
-            if let Some(mode) = PreviewMode::ALL.into_iter().find(|mode| mode.label() == label) {
+            if let Some(mode) = PreviewMode::ALL
+                .into_iter()
+                .find(|mode| mode.label() == label)
+            {
                 s.set_preview_mode(mode);
             }
         })
@@ -354,11 +425,15 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
     let follow_switch = Switch::new(state.auto_follow)
         .web()
         .on_toggle(|s: &mut WorkbenchState| s.auto_follow = !s.auto_follow);
-    let follow_switch = if compact { follow_switch } else { follow_switch.label("跟随") }
-        .build(k)
-        .label("跟随处理进度")
-        .help("跟随处理进度")
-        .key("follow-switch");
+    let follow_switch = if compact {
+        follow_switch
+    } else {
+        follow_switch.label("跟随")
+    }
+    .build(k)
+    .label("跟随处理进度")
+    .help("跟随处理进度")
+    .key("follow-switch");
 
     let (run_label, run_icon, run_action, run_variant, run_key, run_disabled) = if state.running {
         (
@@ -416,18 +491,16 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         }
         .filter("CBZ 漫画包", &["cbz"])
         .filter("ZIP 压缩包", &["zip"]);
-        tx.save_file(opts, |s: &mut WorkbenchState, res, tx| {
-            match res {
-                Ok(Some(path)) => {
-                    let (normalized, fmt) = WorkbenchState::normalize_archive_export_path(&path);
-                    s.export_to_path(&normalized, fmt);
-                    tx.instant();
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    s.status_line = format!("打开导出保存对话框失败：{err}");
-                    tx.instant();
-                }
+        tx.save_file(opts, |s: &mut WorkbenchState, res, tx| match res {
+            Ok(Some(path)) => {
+                let (normalized, fmt) = WorkbenchState::normalize_archive_export_path(&path);
+                s.export_to_path(&normalized, fmt);
+                tx.instant();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.status_line = format!("打开导出保存对话框失败：{err}");
+                tx.instant();
             }
         });
     };
@@ -460,7 +533,11 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .disabled(!can_export)
-        .help(if can_export { "导出 PNG 图片到目录" } else { export_hint })
+        .help(if can_export {
+            "导出 PNG 图片到目录"
+        } else {
+            export_hint
+        })
         .on_press_tx(|s: &mut WorkbenchState, tx| {
             if s.is_busy() {
                 s.status_line = "当前有任务正在运行，请等待完成后再导出".to_string();
@@ -476,17 +553,15 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
                 title: "选择导出图片目录".to_string(),
                 ..FileDialogOptions::default()
             };
-            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| {
-                match res {
-                    Ok(Some(path)) => {
-                        s.export_to_path(&path, ArchiveFormat::Folder);
-                        tx.instant();
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        s.status_line = format!("打开目录选择对话框失败：{err}");
-                        tx.instant();
-                    }
+            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| match res {
+                Ok(Some(path)) => {
+                    s.export_to_path(&path, ArchiveFormat::Folder);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.status_line = format!("打开目录选择对话框失败：{err}");
+                    tx.instant();
                 }
             });
         })
@@ -529,7 +604,11 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
         .expanded(state.inspector_pane.is_open())
-        .help(if state.inspector_pane.is_open() { "隐藏校对面板" } else { "显示校对面板" })
+        .help(if state.inspector_pane.is_open() {
+            "隐藏校对面板"
+        } else {
+            "显示校对面板"
+        })
         .shortcut("alt+i")
         .on_press(|s: &mut WorkbenchState| s.inspector_pane.toggle())
         .build(k)
@@ -560,7 +639,11 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .disabled(busy)
-        .help(if busy { "请等待当前任务完成后再导入" } else { "导入 .cbz / .zip 漫画包或图片" })
+        .help(if busy {
+            "请等待当前任务完成后再导入"
+        } else {
+            "导入 .cbz / .zip 漫画包或图片"
+        })
         .on_press_tx(|s: &mut WorkbenchState, tx| {
             if s.is_busy() {
                 return;
@@ -570,17 +653,15 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
                 ..FileDialogOptions::default()
             }
             .filter("漫画文件", &["cbz", "zip", "png", "jpg", "jpeg", "webp"]);
-            tx.open_file(opts, |s: &mut WorkbenchState, res, tx| {
-                match res {
-                    Ok(Some(path)) => {
-                        s.import_input_path(&path);
-                        tx.instant();
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        s.status_line = format!("打开文件对话框失败：{err}");
-                        tx.instant();
-                    }
+            tx.open_file(opts, |s: &mut WorkbenchState, res, tx| match res {
+                Ok(Some(path)) => {
+                    s.import_input_path(&path);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.status_line = format!("打开文件对话框失败：{err}");
+                    tx.instant();
                 }
             });
         })
@@ -593,7 +674,11 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
         .disabled(busy)
-        .help(if busy { "请等待当前任务完成后再导入" } else { "导入整目录漫画图片" })
+        .help(if busy {
+            "请等待当前任务完成后再导入"
+        } else {
+            "导入整目录漫画图片"
+        })
         .on_press_tx(|s: &mut WorkbenchState, tx| {
             if s.is_busy() {
                 return;
@@ -602,24 +687,27 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
                 title: "选择漫画图片文件夹".to_string(),
                 ..FileDialogOptions::default()
             };
-            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| {
-                match res {
-                    Ok(Some(path)) => {
-                        s.import_input_path(&path);
-                        tx.instant();
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        s.status_line = format!("打开文件夹对话框失败：{err}");
-                        tx.instant();
-                    }
+            tx.open_folder(opts, |s: &mut WorkbenchState, res, tx| match res {
+                Ok(Some(path)) => {
+                    s.import_input_path(&path);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.status_line = format!("打开文件夹对话框失败：{err}");
+                    tx.instant();
                 }
             });
         })
         .build(k)
         .key("import-folder");
 
-    let import_row = row().key("import-actions").w_full().gap(6.0).child(import_file).child(import_dir);
+    let import_row = row()
+        .key("import-actions")
+        .w_full()
+        .gap(6.0)
+        .child(import_file)
+        .child(import_dir);
 
     let mut sb = Sidebar::new()
         .label("页面与参数侧栏")
@@ -631,7 +719,10 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
 
     if state.importing {
         let progress_note = if state.transfer_total > 0 {
-            format!("已解析 {} / {} 页", state.transfer_loaded, state.transfer_total)
+            format!(
+                "已解析 {} / {} 页",
+                state.transfer_loaded, state.transfer_total
+            )
         } else {
             "正在扫描压缩包目录…".to_string()
         };
@@ -649,7 +740,11 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(Loader::new().size(15.0).color(c.border_focus).build(k))
-                    .child(text("正在加载漫画包").font(k.ty.ui_medium).color(c.text_base)),
+                    .child(
+                        text("正在加载漫画包")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base),
+                    ),
             )
             .child(
                 text(state.transfer_target_name.as_str())
@@ -678,16 +773,28 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
             .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
             .disabled(busy)
-            .help(if busy { "请等待当前任务结束后再关闭" } else { "关闭当前漫画，保留原文件和导出结果" })
+            .help(if busy {
+                "请等待当前任务结束后再关闭"
+            } else {
+                "关闭当前漫画，保留原文件和导出结果"
+            })
             .on_press(WorkbenchState::close_manga)
             .build(k)
             .key("close-manga");
         sb = sb.header(
-            row().key("loaded-manga")
+            row()
+                .key("loaded-manga")
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(text(state.project.title.as_str()).font(k.ty.caption()).color(c.text_muted).truncate().grow(1.0).min_w(0.0))
+                .child(
+                    text(state.project.title.as_str())
+                        .font(k.ty.caption())
+                        .color(c.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(close),
         );
         let mut section = SidebarSection::new("页面队列").count(state.project.pages.len());
@@ -705,7 +812,9 @@ fn build_sidebar(state: &WorkbenchState, k: &Kit) -> El {
             match page.stage {
                 PageStage::TypesetDone => {
                     r = r.status(RowStatus::Other(
-                        icon(&oc::CIRCLE_CHECK, 13.0).color(c.success.icon).a11y_hidden(),
+                        icon(&oc::CIRCLE_CHECK, 13.0)
+                            .color(c.success.icon)
+                            .a11y_hidden(),
                     ));
                 }
                 PageStage::Failed { .. } => {
@@ -753,7 +862,11 @@ fn build_settings_entry(k: &Kit) -> El {
                 .child(icon(&oc::SLIDERS, 14.0).color(c.icon_muted).a11y_hidden())
                 .child(text("引擎与阈值").font(k.ty.ui_medium).color(c.text_base))
                 .child(spacer())
-                .child(icon(&oc::CHEVRON_RIGHT, 13.0).color(c.icon_faint).a11y_hidden()),
+                .child(
+                    icon(&oc::CHEVRON_RIGHT, 13.0)
+                        .color(c.icon_faint)
+                        .a11y_hidden(),
+                ),
         )
 }
 
@@ -785,7 +898,11 @@ fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
             s.settings_open = false;
             s.settings_engine_menu_open = false;
         })
-        .child(icon(&oc::ARROW_LEFT, 14.0).color(c.icon_muted).a11y_hidden())
+        .child(
+            icon(&oc::ARROW_LEFT, 14.0)
+                .color(c.icon_muted)
+                .a11y_hidden(),
+        )
         .child(text("返回应用").font(k.ty.ui_medium).color(c.text_base));
 
     let mut nav = col()
@@ -818,14 +935,26 @@ fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
                 .radius(k.radius.sm)
                 .center_y()
                 .gap(8.0)
-                .fill(if active { c.pressed } else { Color::TRANSPARENT })
+                .fill(if active {
+                    c.pressed
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover_fill(c.hover)
                 .on_press(move |s: &mut WorkbenchState| {
                     s.settings_category = category;
                     s.settings_engine_menu_open = false;
                 })
-                .child(icon(glyph, 14.0).color(if active { c.icon_base } else { c.icon_muted }).a11y_hidden())
-                .child(text(category.label()).font(k.ty.ui_medium).color(c.text_base)),
+                .child(
+                    icon(glyph, 14.0)
+                        .color(if active { c.icon_base } else { c.icon_muted })
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(category.label())
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                ),
         );
     }
     nav
@@ -833,13 +962,20 @@ fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
 
 fn build_settings_content(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
     let c = &k.c;
-    let title_style = TextStyle { size: 16.0, ..k.ty.ui_medium };
+    let title_style = TextStyle {
+        size: 16.0,
+        ..k.ty.ui_medium
+    };
     let header = col()
         .key("settings-header")
         .w_full()
         .gap(4.0)
         .child(text("设置").font(title_style).color(c.text_base))
-        .child(text("自定义翻译引擎、检测阈值与默认行为").font(k.ty.small).color(c.text_muted));
+        .child(
+            text("自定义翻译引擎、检测阈值与默认行为")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
 
     let rows = match state.settings_category {
         SettingsCategory::Engine => build_engine_rows(state, k, menus),
@@ -855,7 +991,11 @@ fn build_settings_content(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) 
         .px(32.0)
         .py(24.0)
         .child(header)
-        .child(text(state.settings_category.label()).font(k.ty.small_medium).color(c.text_base))
+        .child(
+            text(state.settings_category.label())
+                .font(k.ty.small_medium)
+                .color(c.text_base),
+        )
         .child(settings_card(k, state.settings_category, rows));
 
     col()
@@ -863,7 +1003,14 @@ fn build_settings_content(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) 
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(body.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).w_full())
+        .child(
+            body.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full(),
+        )
 }
 
 fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Vec<El> {
@@ -884,7 +1031,11 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
         })
         .on_choose(|s: &mut WorkbenchState, label, tx| {
             s.settings_engine_menu_open = false;
-            s.engine_kind = if label == "远程 OpenAI" { EngineKind::RemoteOpenAi } else { EngineKind::LocalHyMt3 };
+            s.engine_kind = if label == "远程 OpenAI" {
+                EngineKind::RemoteOpenAi
+            } else {
+                EngineKind::LocalHyMt3
+            };
             s.commit_setting_change(SettingField::EngineKind, tx);
             tx.instant();
         })
@@ -958,10 +1109,15 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
         k,
         "代理地址",
         "模型下载与远程请求使用的 HTTP 代理，留空表示直连",
-        settings_input(&state.proxy_url, "代理地址", SettingField::ProxyUrl, |s| &mut s.proxy_url)
-            .width(Some(260.0))
-            .build(k)
-            .key("settings-proxy"),
+        settings_input(
+            &state.proxy_url,
+            "代理地址",
+            SettingField::ProxyUrl,
+            |s| &mut s.proxy_url,
+        )
+        .width(Some(260.0))
+        .build(k)
+        .key("settings-proxy"),
     ));
     rows
 }
@@ -1064,7 +1220,9 @@ fn build_update_settings_row(state: &WorkbenchState, k: &Kit) -> El {
         ),
         AppUpdateState::Idle => (
             format!("当前版本 v{version} · 已接入原子更新（仅在启动时检查一次更新，运行期不轮询）"),
-            Badge::new("原子更新已就绪").variant(BadgeVariant::Subtle).build(k),
+            Badge::new("原子更新已就绪")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
         ),
         AppUpdateState::Available(rel) => (
             format!("当前版本 v{version} · 启动检查发现新版本 v{}", rel.version),
@@ -1076,12 +1234,19 @@ fn build_update_settings_row(state: &WorkbenchState, k: &Kit) -> El {
                 .build(k)
                 .key("settings-update-download"),
         ),
-        AppUpdateState::Downloading { progress, detail, .. } => (
+        AppUpdateState::Downloading {
+            progress, detail, ..
+        } => (
             format!("{detail} ({}%)", (progress * 100.0).round() as u32),
-            Badge::new("下载预解压中").variant(BadgeVariant::Accent).build(k),
+            Badge::new("下载预解压中")
+                .variant(BadgeVariant::Accent)
+                .build(k),
         ),
         AppUpdateState::Staged(staged) => (
-            format!("新版本 v{} 已预解压校验就绪，切换时自动保留 models 目录", staged.version),
+            format!(
+                "新版本 v{} 已预解压校验就绪，切换时自动保留 models 目录",
+                staged.version
+            ),
             Button::new("立即重启更新")
                 .icon(&oc::REFRESH)
                 .variant(ButtonVariant::Submit)
@@ -1094,7 +1259,9 @@ fn build_update_settings_row(state: &WorkbenchState, k: &Kit) -> El {
         ),
         AppUpdateState::Failed(err) => (
             format!("更新准备失败：{err}"),
-            Badge::new("更新失败").variant(BadgeVariant::Neutral).build(k),
+            Badge::new("更新失败")
+                .variant(BadgeVariant::Neutral)
+                .build(k),
         ),
     };
     settings_row(k, "应用版本与原子更新", &desc, control)
@@ -1116,7 +1283,12 @@ fn settings_row(k: &Kit, title: &str, description: &str, control: El) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(text(title).font(k.ty.ui_medium).color(c.text_base))
-                .child(text(description).font(k.ty.small).color(c.text_muted).wrap()),
+                .child(
+                    text(description)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
         )
         .child(control)
 }
@@ -1153,7 +1325,10 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
         (agg_done as f32 / agg_total as f32).clamp(0.0, 1.0)
     };
 
-    let title_style = TextStyle { size: 18.0, ..k.ty.ui_medium };
+    let title_style = TextStyle {
+        size: 18.0,
+        ..k.ty.ui_medium
+    };
     let gpu = report.gpu;
     let env_badges = row()
         .key("setup-env-badges")
@@ -1205,13 +1380,21 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
                 .w_full()
                 .gap(12.0)
                 .center_y()
-                .child(el().size(36.0, 36.0).pixels_fit(logo, SurfaceFit::Fit).a11y_hidden())
+                .child(
+                    el().size(36.0, 36.0)
+                        .pixels_fit(logo, SurfaceFit::Fit)
+                        .a11y_hidden(),
+                )
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(3.0)
-                        .child(text("欢迎使用 Ranga · 运行环境与模型准备").font(title_style).color(c.text_base))
+                        .child(
+                            text("欢迎使用 Ranga · 运行环境与模型准备")
+                                .font(title_style)
+                                .color(c.text_base),
+                        )
                         .child(
                             text(format!(
                                 "全部依赖将保存至程序同级目录：{}",
@@ -1309,10 +1492,15 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
                 k,
                 "HTTP 代理地址",
                 "留空表示直连（推荐直连 HF 镜像）；若使用本地代理可保持默认",
-                settings_input(&state.proxy_url, "代理地址", SettingField::ProxyUrl, |s| &mut s.proxy_url)
-                    .width(Some(240.0))
-                    .build(k)
-                    .key("setup-proxy"),
+                settings_input(
+                    &state.proxy_url,
+                    "代理地址",
+                    SettingField::ProxyUrl,
+                    |s| &mut s.proxy_url,
+                )
+                .width(Some(240.0))
+                .build(k)
+                .key("setup-proxy"),
             ),
             settings_row(
                 k,
@@ -1465,7 +1653,11 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
             .map(|item| build_dep_item_row(item, k))
             .collect();
         items_col = items_col
-            .child(text(category.label_zh()).font(k.ty.small_medium).color(c.text_base))
+            .child(
+                text(category.label_zh())
+                    .font(k.ty.small_medium)
+                    .color(c.text_base),
+            )
             .child(setup_card(&format!("setup-group-{category:?}"), k, rows));
     }
 
@@ -1492,7 +1684,9 @@ fn build_setup_screen(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> E
                 .w_full()
                 .center_y()
                 .child(center_box)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full(),
@@ -1579,7 +1773,11 @@ fn build_dep_item_row(item: &DepItemState, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(text(item.name).font(k.ty.ui_medium).color(c.text_base))
-                .child(Badge::new(item.target_rel_path).variant(BadgeVariant::Subtle).build(k))
+                .child(
+                    Badge::new(item.target_rel_path)
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                )
                 .child(spacer())
                 .child(
                     text(item.status.label_zh())
@@ -1696,7 +1894,10 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
         .on_close(|s: &mut WorkbenchState| s.stage_menu_open = false)
         .on_choose(|s: &mut WorkbenchState, label, _| {
             s.stage_menu_open = false;
-            if let Some(stage) = SingleStage::ALL.into_iter().find(|stage| stage.label() == label) {
+            if let Some(stage) = SingleStage::ALL
+                .into_iter()
+                .find(|stage| stage.label() == label)
+            {
                 s.run_single_stage_test(stage);
             }
         })
@@ -1715,7 +1916,12 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
     );
     if bar_value.is_some() {
         status_right = status_right
-            .child(ProgressCircle::new(frac).size(13.0).label("总进度").build(k))
+            .child(
+                ProgressCircle::new(frac)
+                    .size(13.0)
+                    .label("总进度")
+                    .build(k),
+            )
             .child(text(format!("{pct}%")).font(k.ty.mono).color(c.text_muted));
     }
     if !transfer_active && let Some(elapsed_label) = state.pipeline_timer.formatted_label() {
@@ -1749,7 +1955,10 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
     let viewport = if state.importing {
         let detail = if state.transfer_total > 0 {
             if state.transfer_current_item.is_empty() {
-                format!("正在解析第 {} / {} 页…", state.transfer_loaded, state.transfer_total)
+                format!(
+                    "正在解析第 {} / {} 页…",
+                    state.transfer_loaded, state.transfer_total
+                )
             } else {
                 format!(
                     "正在解压第 {} / {} 页 · {}",
@@ -1788,12 +1997,7 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
                             .color(c.text_base)
                             .truncate(),
                     )
-                    .child(
-                        text(detail)
-                            .font(k.ty.small)
-                            .color(c.text_muted)
-                            .truncate(),
-                    )
+                    .child(text(detail).font(k.ty.small).color(c.text_muted).truncate())
                     .child(
                         Progress::new(state.transfer_progress())
                             .label(progress_label)
@@ -1810,7 +2014,11 @@ fn build_main_pane(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> El {
             .center()
             .gap(10.0)
             .child(icon(&oc::PHOTO, 32.0).color(c.icon_faint).a11y_hidden())
-            .child(text("拖入 .cbz / .zip 漫画包或图片开始处理").font(k.ty.ui_medium).color(c.text_muted))
+            .child(
+                text("拖入 .cbz / .zip 漫画包或图片开始处理")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_muted),
+            )
             .child(
                 text("支持逐阶段独立调试，本地 Hy-MT3-1.8B 离线推理与 OpenAI 接口双引擎切换")
                     .font(k.ty.small)
@@ -1885,10 +2093,18 @@ fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(text("端到端耗时分析").font(k.ty.ui_medium).color(c.text_base))
+        .child(
+            text("端到端耗时分析")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
         .child(spacer());
     if let Some(wall) = wall {
-        header = header.child(text(format!("端到端 {}", fmt_dur(wall))).font(k.ty.mono).color(c.text_base));
+        header = header.child(
+            text(format!("端到端 {}", fmt_dur(wall)))
+                .font(k.ty.mono)
+                .color(c.text_base),
+        );
     }
     header = header.child(
         Button::new("关闭")
@@ -1918,43 +2134,71 @@ fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text(stage.label()).font(k.ty.small).color(c.text_muted).w(96.0))
                 .child(
-                    el().w(64.0).h(4.0).radius(2.0).fill(c.border_muted).child(
-                        el().w(64.0 * share).h(4.0).radius(2.0).fill(c.border_focus),
-                    ),
+                    text(stage.label())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .w(96.0),
                 )
-                .child(text(fmt_dur(totals[i])).font(k.ty.mono).color(c.text_base).w(70.0))
-                .child(text(format!("均 {average}")).font(k.ty.mono).color(c.text_muted).w(80.0))
-                .child(text(format!("{:.0}%", share * 100.0)).font(k.ty.mono).color(c.text_muted).w(40.0)),
+                .child(
+                    el().w(64.0)
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(c.border_muted)
+                        .child(el().w(64.0 * share).h(4.0).radius(2.0).fill(c.border_focus)),
+                )
+                .child(
+                    text(fmt_dur(totals[i]))
+                        .font(k.ty.mono)
+                        .color(c.text_base)
+                        .w(70.0),
+                )
+                .child(
+                    text(format!("均 {average}"))
+                        .font(k.ty.mono)
+                        .color(c.text_muted)
+                        .w(80.0),
+                )
+                .child(
+                    text(format!("{:.0}%", share * 100.0))
+                        .font(k.ty.mono)
+                        .color(c.text_muted)
+                        .w(40.0),
+                ),
         );
     }
 
     let mut table = col().key("timing-page-table").w_full().gap(2.0);
-    let mut head_row = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(text("页面").font(k.ty.caption()).color(c.text_faint).grow(1.0).min_w(0.0));
+    let mut head_row = row().w_full().gap(6.0).center_y().child(
+        text("页面")
+            .font(k.ty.caption())
+            .color(c.text_faint)
+            .grow(1.0)
+            .min_w(0.0),
+    );
     for stage in SingleStage::ALL {
-        let short = stage.label().split_once(". ").map_or(stage.label(), |(_, name)| name);
+        let short = stage
+            .label()
+            .split_once(". ")
+            .map_or(stage.label(), |(_, name)| name);
         head_row = head_row.child(text(short).font(k.ty.caption()).color(c.text_faint).w(58.0));
     }
-    head_row = head_row.child(text("合计").font(k.ty.caption()).color(c.text_faint).w(64.0));
+    head_row = head_row.child(
+        text("合计")
+            .font(k.ty.caption())
+            .color(c.text_faint)
+            .w(64.0),
+    );
     table = table.child(head_row);
     for timing in &state.page_timings {
-        let mut page_row = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(
-                text(format!("#{} {}", timing.page_index + 1, timing.name))
-                    .font(k.ty.small)
-                    .color(c.text_muted)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
+        let mut page_row = row().w_full().gap(6.0).center_y().child(
+            text(format!("#{} {}", timing.page_index + 1, timing.name))
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
         let mut page_total = Duration::ZERO;
         for measured in timing.stages {
             if let Some(d) = measured {
@@ -1967,7 +2211,12 @@ fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
                     .w(58.0),
             );
         }
-        page_row = page_row.child(text(fmt_dur(page_total)).font(k.ty.mono).color(c.text_base).w(64.0));
+        page_row = page_row.child(
+            text(fmt_dur(page_total))
+                .font(k.ty.mono)
+                .color(c.text_base)
+                .w(64.0),
+        );
         table = table.child(page_row);
     }
 
@@ -1997,7 +2246,14 @@ fn build_timing_panel(state: &WorkbenchState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(c.layer_01)
-        .child(body.scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).w_full())
+        .child(
+            body.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full(),
+        )
 }
 
 /// Compact duration label for the timing analysis tables.
@@ -2031,7 +2287,11 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
     let c = &k.c;
     let busy = state.is_busy();
     let has_pages = !state.project.pages.is_empty();
-    let bubble_count = state.project.pages.get(state.selected_page).map_or(0, |p| p.bubbles.len());
+    let bubble_count = state
+        .project
+        .pages
+        .get(state.selected_page)
+        .map_or(0, |p| p.bubbles.len());
 
     let retranslate_btn = Button::new("重翻")
         .icon(&oc::REFRESH)
@@ -2060,7 +2320,11 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(text("气泡校对").font(k.ty.ui_medium).color(c.text_base))
-        .child(Badge::new(format!("{bubble_count}")).variant(BadgeVariant::Subtle).build(k))
+        .child(
+            Badge::new(format!("{bubble_count}"))
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        )
         .child(spacer())
         .child(retranslate_btn)
         .child(apply_btn);
@@ -2080,7 +2344,10 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         } else {
             let ocr_done = matches!(
                 page.stage,
-                PageStage::OcrDone | PageStage::Inpainted | PageStage::Translated | PageStage::TypesetDone
+                PageStage::OcrDone
+                    | PageStage::Inpainted
+                    | PageStage::Translated
+                    | PageStage::TypesetDone
             );
             for bubble in ordered {
                 list = list.child(build_bubble_card(state, &bubble, ocr_done, k));
@@ -2097,10 +2364,12 @@ fn build_inspector(state: &WorkbenchState, k: &Kit) -> El {
         .child(header)
         .child(Divider::horizontal().build(k))
         .child(
-            list.scroll(ScrollSpec { stick_bottom: false })
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full(),
+            list.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full(),
         )
 }
 
@@ -2132,21 +2401,37 @@ fn build_bubble_card(
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(text(format!("#{}", bubble.reading_order + 1)).font(k.ty.mono).color(c.text_base))
+        .child(
+            text(format!("#{}", bubble.reading_order + 1))
+                .font(k.ty.mono)
+                .color(c.text_base),
+        )
         .child(
             Badge::new(kind_tag)
-                .variant(if bubble.kind == BubbleKind::Speech { BadgeVariant::Neutral } else { BadgeVariant::Subtle })
+                .variant(if bubble.kind == BubbleKind::Speech {
+                    BadgeVariant::Neutral
+                } else {
+                    BadgeVariant::Subtle
+                })
                 .build(k),
         );
 
     if preserved {
-        meta_row = meta_row.child(Badge::new("原样保留").variant(BadgeVariant::Subtle).build(k));
+        meta_row = meta_row.child(
+            Badge::new("原样保留")
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
     }
 
     if !valid_confs.is_empty() {
         let avg = valid_confs.iter().sum::<f32>() / valid_confs.len() as f32;
         let pct = (avg * 100.0).round() as u32;
-        meta_row = meta_row.child(Badge::new(format!("{pct}%")).variant(BadgeVariant::Subtle).build(k));
+        meta_row = meta_row.child(
+            Badge::new(format!("{pct}%"))
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
     }
 
     meta_row = meta_row.child(spacer()).child(
@@ -2159,7 +2444,11 @@ fn build_bubble_card(
             .key(format!("orient-{bid}")),
     );
 
-    let ja_line = if bubble.source_ja.is_empty() { "（未识别文本）" } else { bubble.source_ja.as_str() };
+    let ja_line = if bubble.source_ja.is_empty() {
+        "（未识别文本）"
+    } else {
+        bubble.source_ja.as_str()
+    };
     let mut card = col()
         .key(format!("bubble-card-{bid}"))
         .w_full()

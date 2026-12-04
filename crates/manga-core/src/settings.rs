@@ -158,7 +158,9 @@ pub fn resolve_user_settings_path() -> PathBuf {
     if let Some(override_path) = env_non_empty("RANGA_SETTINGS_PATH") {
         return PathBuf::from(override_path);
     }
-    resolve_user_config_dir().join("Ranga").join("settings.json")
+    resolve_user_config_dir()
+        .join("Ranga")
+        .join("settings.json")
 }
 
 fn resolve_user_config_dir() -> PathBuf {

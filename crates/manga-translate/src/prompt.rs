@@ -24,7 +24,11 @@ pub fn build_page_messages(
     for (i, (key, text)) in bubbles_ordered.iter().enumerate() {
         let key_json = serde_json::to_string(key)?;
         let val_json = serde_json::to_string(text)?;
-        let comma = if i + 1 < bubbles_ordered.len() { "," } else { "" };
+        let comma = if i + 1 < bubbles_ordered.len() {
+            ","
+        } else {
+            ""
+        };
         json_input.push_str(&format!("  {key_json}: {val_json}{comma}\n"));
     }
     json_input.push('}');
@@ -34,7 +38,11 @@ pub fn build_page_messages(
         prompt.push_str("参考下面的翻译：\n");
         for entry in glossary {
             if !entry.source_ja.trim().is_empty() && !entry.target_zh.trim().is_empty() {
-                prompt.push_str(&format!("{} 翻译成 {}\n", entry.source_ja.trim(), entry.target_zh.trim()));
+                prompt.push_str(&format!(
+                    "{} 翻译成 {}\n",
+                    entry.source_ja.trim(),
+                    entry.target_zh.trim()
+                ));
             }
         }
         prompt.push('\n');
@@ -89,7 +97,11 @@ pub fn build_single_messages(
         prompt.push_str("参考下面的翻译：\n");
         for entry in glossary {
             if !entry.source_ja.trim().is_empty() && !entry.target_zh.trim().is_empty() {
-                prompt.push_str(&format!("{} 翻译成 {}\n", entry.source_ja.trim(), entry.target_zh.trim()));
+                prompt.push_str(&format!(
+                    "{} 翻译成 {}\n",
+                    entry.source_ja.trim(),
+                    entry.target_zh.trim()
+                ));
             }
         }
     }

@@ -93,10 +93,13 @@ pub fn translate_page(
             model,
             temperature,
         } => {
-            let is_loopback =
-                base_url.contains("127.0.0.1") || base_url.contains("localhost") || base_url.contains("[::1]");
+            let is_loopback = base_url.contains("127.0.0.1")
+                || base_url.contains("localhost")
+                || base_url.contains("[::1]");
             if api_key.trim().is_empty() && !is_loopback {
-                return Err(TranslateError::Config("Remote OpenAI API key is empty".to_string()));
+                return Err(TranslateError::Config(
+                    "Remote OpenAI API key is empty".to_string(),
+                ));
             }
             (
                 base_url.clone(),
@@ -242,7 +245,13 @@ fn translate_single_with_retry(
     is_local_hymt3: bool,
     params: &ChatCompletionParams,
 ) -> Result<String, TranslateError> {
-    let msgs = prompt::build_single_messages(source_text, glossary, context, target_language, is_local_hymt3);
+    let msgs = prompt::build_single_messages(
+        source_text,
+        glossary,
+        context,
+        target_language,
+        is_local_hymt3,
+    );
     let first = chat_completions_with_agent(agent, endpoint, api_key, model, &msgs, params)?
         .trim()
         .to_string();
@@ -253,12 +262,14 @@ fn translate_single_with_retry(
         return Ok(first);
     }
 
-    let retry_msgs = prompt::build_single_messages(source_text, glossary, None, target_language, is_local_hymt3);
+    let retry_msgs =
+        prompt::build_single_messages(source_text, glossary, None, target_language, is_local_hymt3);
     let mut retry_params = params.clone();
     retry_params.temperature = retry_params.temperature.min(0.2);
-    let second = chat_completions_with_agent(agent, endpoint, api_key, model, &retry_msgs, &retry_params)?
-        .trim()
-        .to_string();
+    let second =
+        chat_completions_with_agent(agent, endpoint, api_key, model, &retry_msgs, &retry_params)?
+            .trim()
+            .to_string();
     if (needs_kana_retry(source_text, &second) && !first.is_empty() && !echoed_context)
         || second.is_empty()
     {

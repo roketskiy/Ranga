@@ -1,9 +1,9 @@
 //! Core data structures for manga pages, speech bubbles, text lines, and configuration.
 
-use std::path::Path;
-use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Resolves the Ranga workspace or portable bundle root directory.
 ///
@@ -39,9 +39,7 @@ pub fn resolve_project_root() -> PathBuf {
             && exe
                 .ancestors()
                 .any(|a| a.file_name().is_some_and(|n| n == "target"));
-        if !in_cargo_target
-            && let Some(dir) = exe.parent()
-        {
+        if !in_cargo_target && let Some(dir) = exe.parent() {
             return dir.to_path_buf();
         }
         if let Ok(cwd) = std::env::current_dir()

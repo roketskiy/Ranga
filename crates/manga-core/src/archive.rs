@@ -78,7 +78,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             let num_b = &bytes_b[start_b..ib];
             let trimmed_a = trim_leading_zeros(num_a);
             let trimmed_b = trim_leading_zeros(num_b);
-            let ord = trimmed_a.len().cmp(&trimmed_b.len()).then_with(|| trimmed_a.cmp(trimmed_b));
+            let ord = trimmed_a
+                .len()
+                .cmp(&trimmed_b.len())
+                .then_with(|| trimmed_a.cmp(trimmed_b));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -211,9 +214,10 @@ fn import_single_image<F>(
 where
     F: FnMut(ImportProgress),
 {
-    let name = input
-        .file_name()
-        .map_or_else(|| "page_0001.png".to_string(), |n| n.to_string_lossy().into_owned());
+    let name = input.file_name().map_or_else(
+        || "page_0001.png".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let dest = work_source_dir.join(&name);
     std::fs::copy(input, &dest).map_err(|source| CoreError::Io {
         path: dest.clone(),
@@ -257,10 +261,11 @@ where
             path: dest.clone(),
             source,
         })?;
-        let (width, height) = image::image_dimensions(&dest).map_err(|source| CoreError::Image {
-            path: dest.clone(),
-            source,
-        })?;
+        let (width, height) =
+            image::image_dimensions(&dest).map_err(|source| CoreError::Image {
+                path: dest.clone(),
+                source,
+            })?;
         pages.push(PageDocument {
             index: idx,
             name: rel_name.clone(),
@@ -349,19 +354,22 @@ where
             continue;
         }
         buffer.clear();
-        entry.read_to_end(&mut buffer).map_err(|source| CoreError::Io {
-            path: archive_path.to_path_buf(),
-            source,
-        })?;
+        entry
+            .read_to_end(&mut buffer)
+            .map_err(|source| CoreError::Io {
+                path: archive_path.to_path_buf(),
+                source,
+            })?;
         let dest = work_source_dir.join(format!("{i:04}_{}", sanitize_flat_name(&raw_name)));
         std::fs::write(&dest, &buffer).map_err(|source| CoreError::Io {
             path: dest.clone(),
             source,
         })?;
-        let (width, height) = image::image_dimensions(&dest).map_err(|source| CoreError::Image {
-            path: dest.clone(),
-            source,
-        })?;
+        let (width, height) =
+            image::image_dimensions(&dest).map_err(|source| CoreError::Image {
+                path: dest.clone(),
+                source,
+            })?;
         pages.push(PageDocument {
             index: pages.len(),
             name: raw_name.clone(),

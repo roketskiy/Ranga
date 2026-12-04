@@ -667,7 +667,9 @@ fn extend_speech_lines_over_vertical_strokes(
 
         // Extend downward (e.g. "やめー", "対象ノ鬼号――").
         let start_down = (line.bbox.bottom().ceil() as i32).max(mask_top);
-        let end_down = (start_down + max_scan).min(mask_bottom - 2).min(img_h as i32 - 1);
+        let end_down = (start_down + max_scan)
+            .min(mask_bottom - 2)
+            .min(img_h as i32 - 1);
         let mut last_down: Option<i32> = None;
         let mut gap = 0i32;
         for py in start_down..=end_down {
@@ -738,7 +740,8 @@ fn estimate_mask_median_luminance(rgb: &RgbImage, mask: &BubbleMask) -> Option<i
                 continue;
             }
             let p = rgb.get_pixel(mask.origin_x + lx, mask.origin_y + ly);
-            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+            let lum =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
             lums.push(lum);
         }
     }
@@ -767,7 +770,8 @@ fn band_has_safe_mask_interior(mask: &BubbleMask, px0: u32, px1: u32, py: u32) -
 fn band_has_ink(rgb: &RgbImage, bg_lum: i16, px0: u32, px1: u32, py: u32) -> bool {
     for px in px0..=px1 {
         let p = rgb.get_pixel(px, py);
-        let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
+        let lum =
+            ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
         if (lum - bg_lum).abs() >= 52 {
             return true;
         }

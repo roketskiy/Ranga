@@ -10,14 +10,14 @@ pub mod overlay;
 pub mod runtime;
 pub mod text_loc;
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::path::PathBuf;
 use image::GrayImage;
 use image::Luma;
 use manga_core::BubbleRegion;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub use bubble::BubbleMask;
@@ -93,7 +93,11 @@ impl PageMaskSet {
             let mut img = GrayImage::new(mask.width, mask.height);
             for y in 0..mask.height {
                 for x in 0..mask.width {
-                    let val = if mask.data[(y * mask.width + x) as usize] != 0 { 255 } else { 0 };
+                    let val = if mask.data[(y * mask.width + x) as usize] != 0 {
+                        255
+                    } else {
+                        0
+                    };
                     img.put_pixel(x, y, Luma([val]));
                 }
             }
@@ -142,7 +146,9 @@ impl PageMaskSet {
                 }
             }
             if !loaded.is_empty() {
-                return Self { bubble_masks: loaded };
+                return Self {
+                    bubble_masks: loaded,
+                };
             }
         }
 
@@ -163,7 +169,9 @@ impl PageMaskSet {
                 },
             );
         }
-        Self { bubble_masks: fallback }
+        Self {
+            bubble_masks: fallback,
+        }
     }
 }
 

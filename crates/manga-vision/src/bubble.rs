@@ -166,9 +166,10 @@ pub fn detect_and_segment_with_sessions(
             .iter()
             .map(|r| r.bbox.intersection_area(&seg.bbox))
             .sum();
-        let already_covered = regions.iter().any(|r| {
-            iou(&r.bbox, &seg.bbox) > 0.35 || r.bbox.contains_center_of(&seg.bbox)
-        }) || covered_sum > seg.bbox.area() * 0.45;
+        let already_covered = regions
+            .iter()
+            .any(|r| iou(&r.bbox, &seg.bbox) > 0.35 || r.bbox.contains_center_of(&seg.bbox))
+            || covered_sum > seg.bbox.area() * 0.45;
         if !already_covered {
             let id = next_id;
             next_id += 1;
@@ -193,7 +194,8 @@ pub fn detect_and_segment_with_sessions(
     // Add any text_bubble detections that fell outside detected bubble regions.
     for tb in &text_bubble_dets {
         let inside_bubble = regions.iter().any(|r| {
-            r.bbox.contains_center_of(&tb.bbox) || r.bbox.intersection_area(&tb.bbox) > tb.bbox.area() * 0.4
+            r.bbox.contains_center_of(&tb.bbox)
+                || r.bbox.intersection_area(&tb.bbox) > tb.bbox.area() * 0.4
         });
         if !inside_bubble {
             let id = next_id;
@@ -218,7 +220,8 @@ pub fn detect_and_segment_with_sessions(
     // Add free-text regions (SFX / captions outside speech bubbles).
     for ft in &free_text_dets {
         let inside_bubble = regions.iter().any(|r| {
-            r.bbox.contains_center_of(&ft.bbox) || r.bbox.intersection_area(&ft.bbox) > ft.bbox.area() * 0.5
+            r.bbox.contains_center_of(&ft.bbox)
+                || r.bbox.intersection_area(&ft.bbox) > ft.bbox.area() * 0.5
         });
         if inside_bubble {
             continue;
@@ -244,7 +247,12 @@ pub fn detect_and_segment_with_sessions(
         region.reading_order = order;
     }
 
-    Ok((regions, PageMaskSet { bubble_masks: masks }))
+    Ok((
+        regions,
+        PageMaskSet {
+            bubble_masks: masks,
+        },
+    ))
 }
 
 fn run_rtdetr_detector(
@@ -268,12 +276,14 @@ fn run_rtdetr_detector(
             p2[i] = f32::from(b) * inv255;
         }
     }
-    let orig_sizes = Array2::<i64>::from_shape_vec((1, 2), vec![i64::from(img_w), i64::from(img_h)])
-        .map_err(|err| VisionError::Shape(err.to_string()))?;
+    let orig_sizes =
+        Array2::<i64>::from_shape_vec((1, 2), vec![i64::from(img_w), i64::from(img_h)])
+            .map_err(|err| VisionError::Shape(err.to_string()))?;
 
     let img_val = Tensor::from_array(input_tensor)?;
     let size_val = Tensor::from_array(orig_sizes)?;
-    let outputs = session.run(ort::inputs!["images" => img_val, "orig_target_sizes" => size_val])?;
+    let outputs =
+        session.run(ort::inputs!["images" => img_val, "orig_target_sizes" => size_val])?;
 
     let labels = outputs["labels"].try_extract_array::<i64>()?;
     let boxes = outputs["boxes"].try_extract_array::<f32>()?;
@@ -320,7 +330,10 @@ fn run_yolo_bubble_seg(
     let pad_y = (INPUT_SIDE - new_h) / 2;
 
     let resized = image::imageops::resize(rgb, new_w, new_h, FilterType::Triangle);
-    let mut input = Array4::<f32>::from_elem((1, 3, INPUT_SIDE as usize, INPUT_SIDE as usize), 114.0 / 255.0);
+    let mut input = Array4::<f32>::from_elem(
+        (1, 3, INPUT_SIDE as usize, INPUT_SIDE as usize),
+        114.0 / 255.0,
+    );
     let side = INPUT_SIDE as usize;
     let plane_len = side * side;
     let inv255 = 1.0f32 / 255.0;
@@ -532,9 +545,18 @@ fn clip_mask_to_rect(mask: &BubbleMask, rect: &Rect) -> Option<BubbleMask> {
 fn rect_to_contour(r: &Rect) -> Vec<Point> {
     vec![
         Point { x: r.x, y: r.y },
-        Point { x: r.right(), y: r.y },
-        Point { x: r.right(), y: r.bottom() },
-        Point { x: r.x, y: r.bottom() },
+        Point {
+            x: r.right(),
+            y: r.y,
+        },
+        Point {
+            x: r.right(),
+            y: r.bottom(),
+        },
+        Point {
+            x: r.x,
+            y: r.bottom(),
+        },
     ]
 }
 
@@ -651,7 +673,8 @@ fn classify_bubble_inpaint(rgb: &RgbImage, mask: &BubbleMask) -> InpaintMode {
             }
             total_samples += 1;
             let p = rgb.get_pixel(mask.origin_x + lx, mask.origin_y + ly);
-            let lum = ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
+            let lum =
+                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8;
             if lum > 160 {
                 bright_lums.push(lum);
                 bright_colors.push([p[0], p[1], p[2]]);
@@ -728,7 +751,8 @@ fn sort_manga_reading_order(regions: &mut [BubbleRegion]) {
     let mut bands: Vec<Vec<BubbleRegion>> = Vec::new();
     for reg in regions.iter().cloned() {
         let matches_last = bands.last().is_some_and(|last_band| {
-            let band_y = last_band.iter().map(|r| r.bbox.center_y()).sum::<f32>() / last_band.len() as f32;
+            let band_y =
+                last_band.iter().map(|r| r.bbox.center_y()).sum::<f32>() / last_band.len() as f32;
             (reg.bbox.center_y() - band_y).abs() <= band_gap
         });
         if matches_last && let Some(last_band) = bands.last_mut() {

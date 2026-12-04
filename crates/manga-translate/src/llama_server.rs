@@ -74,7 +74,8 @@ impl LlamaServerGuard {
         let mut command = Command::new(&bin);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = command.args([
+        let mut child = command
+            .args([
                 "-m",
                 &model_path.to_string_lossy(),
                 "--host",
@@ -95,7 +96,9 @@ impl LlamaServerGuard {
             .stdout(Stdio::null())
             .stderr(stderr)
             .spawn()
-            .map_err(|err| TranslateError::Server(format!("Failed to launch {}: {err}", bin.display())))?;
+            .map_err(|err| {
+                TranslateError::Server(format!("Failed to launch {}: {err}", bin.display()))
+            })?;
 
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
@@ -150,7 +153,10 @@ fn ensure_llama_gpu_available(bin: &Path) -> Result<(), TranslateError> {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let output = cmd.output().map_err(|err| {
-        TranslateError::Server(format!("Failed to probe GPU devices via {}: {err}", bin.display()))
+        TranslateError::Server(format!(
+            "Failed to probe GPU devices via {}: {err}",
+            bin.display()
+        ))
     })?;
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);
@@ -163,7 +169,10 @@ fn ensure_llama_gpu_available(bin: &Path) -> Result<(), TranslateError> {
     let devices = String::from_utf8_lossy(&output.stdout);
     let has_gpu = devices.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
-        lower.contains("cuda") || lower.contains("vulkan") || lower.contains("metal") || lower.contains("rocm")
+        lower.contains("cuda")
+            || lower.contains("vulkan")
+            || lower.contains("metal")
+            || lower.contains("rocm")
     });
     if !has_gpu {
         return Err(TranslateError::Server(format!(
@@ -175,7 +184,10 @@ fn ensure_llama_gpu_available(bin: &Path) -> Result<(), TranslateError> {
     Ok(())
 }
 
-fn find_llama_server(models_dir: &Path, explicit: Option<&Path>) -> Result<PathBuf, TranslateError> {
+fn find_llama_server(
+    models_dir: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, TranslateError> {
     #[cfg(target_os = "windows")]
     let exe_name = "llama-server.exe";
     #[cfg(not(target_os = "windows"))]

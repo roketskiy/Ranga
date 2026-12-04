@@ -300,12 +300,11 @@ impl PipelineTimer {
     pub fn formatted_label(&self) -> Option<String> {
         match *self {
             Self::Idle => None,
-            Self::Running { started_at } => {
-                Some(format!("用时 {}", format_elapsed_whole(started_at.elapsed())))
-            }
-            Self::Finished { elapsed } => {
-                Some(format!("用时 {}", format_elapsed_precise(elapsed)))
-            }
+            Self::Running { started_at } => Some(format!(
+                "用时 {}",
+                format_elapsed_whole(started_at.elapsed())
+            )),
+            Self::Finished { elapsed } => Some(format!("用时 {}", format_elapsed_precise(elapsed))),
         }
     }
 }
@@ -436,7 +435,10 @@ impl WorkbenchState {
             EngineChoice::RemoteOpenAi => EngineKind::RemoteOpenAi,
         };
         let local_model = if loaded_settings.local_model_path.trim().is_empty() {
-            format!("models/{}", manga_vision::deps::translation_model_rel_path())
+            format!(
+                "models/{}",
+                manga_vision::deps::translation_model_rel_path()
+            )
         } else {
             loaded_settings.local_model_path.clone()
         };
@@ -468,9 +470,12 @@ impl WorkbenchState {
         let text_thresh_str = format_setting_float(config.text_det_thresh);
         let font_scale_str = format_setting_float(config.default_font_scale);
 
-        let setup_include_translation = loaded_settings.setup_include_translation.unwrap_or_else(|| {
-            manga_vision::deps::should_default_include_translation(&config.models_dir)
-        });
+        let setup_include_translation =
+            loaded_settings
+                .setup_include_translation
+                .unwrap_or_else(|| {
+                    manga_vision::deps::should_default_include_translation(&config.models_dir)
+                });
         let preferred_flavor = loaded_settings.setup_flavor.map(acceleration_to_flavor);
         let setup_report = manga_vision::deps::inspect_dependencies(
             &config.models_dir,
@@ -500,7 +505,10 @@ impl WorkbenchState {
                     &config.work_dir,
                     "WARN",
                     "SETTINGS_LOAD",
-                    &format!("failed to parse {}, using defaults: {err}", settings_path.display()),
+                    &format!(
+                        "failed to parse {}, using defaults: {err}",
+                        settings_path.display()
+                    ),
                 );
             }
         }
@@ -575,7 +583,8 @@ impl WorkbenchState {
             transfer_current_item: String::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             pipeline_timer: PipelineTimer::Idle,
-            status_line: "拖入 .cbz / .zip / 图片或文件夹，点击“开始全自动翻译”即可流水线处理".to_string(),
+            status_line: "拖入 .cbz / .zip / 图片或文件夹，点击“开始全自动翻译”即可流水线处理"
+                .to_string(),
             current_stage_label: "待命".to_string(),
             drop_hover: false,
             original_pixels: Pixels::new(),
@@ -640,7 +649,11 @@ impl WorkbenchState {
     /// Returns whether any pipeline, translation, import, or export task is currently active.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.running || self.retranslating || self.importing || self.exporting || self.setup_downloading
+        self.running
+            || self.retranslating
+            || self.importing
+            || self.exporting
+            || self.setup_downloading
     }
 
     /// Returns the normalized progress fraction (`0.0..=1.0`) for an active import or export.
@@ -689,13 +702,20 @@ impl WorkbenchState {
             self.project = loaded;
             self.selected_page = 0;
             self.selected_bubble = 0;
-            self.status_line = format!("已载入示例工程：{}（{} 页）", self.project.title, self.project.pages.len());
+            self.status_line = format!(
+                "已载入示例工程：{}（{} 页）",
+                self.project.title,
+                self.project.pages.len()
+            );
             self.current_stage_label = "嵌字已完成".to_string();
             self.sync_bubble_edits();
             self.refresh_active_previews();
             return;
         }
-        let sample_cbz = root.join("artifacts").join("fixtures").join("sample_manga.cbz");
+        let sample_cbz = root
+            .join("artifacts")
+            .join("fixtures")
+            .join("sample_manga.cbz");
         if sample_cbz.is_file() {
             self.import_input_path_sync(&sample_cbz);
         }
@@ -742,10 +762,13 @@ impl WorkbenchState {
 
                 for (i, path) in paths_owned.iter().enumerate() {
                     let sub = work_source.join(format!("batch_{i:03}"));
-                    let item_name = path
-                        .file_name()
-                        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    if last_push.elapsed() >= std::time::Duration::from_millis(80) || i + 1 == total_batches {
+                    let item_name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    if last_push.elapsed() >= std::time::Duration::from_millis(80)
+                        || i + 1 == total_batches
+                    {
                         last_push = std::time::Instant::now();
                         let h = handle.clone();
                         let item_label = item_name.clone();
@@ -753,7 +776,11 @@ impl WorkbenchState {
                             state.transfer_loaded = i + 1;
                             state.transfer_total = total_batches;
                             state.transfer_current_item = item_label.clone();
-                            state.status_line = format!("正在批量载入（{}/{}）：{item_label}…", i + 1, total_batches);
+                            state.status_line = format!(
+                                "正在批量载入（{}/{}）：{item_label}…",
+                                i + 1,
+                                total_batches
+                            );
                             tx.instant();
                         });
                     }
@@ -805,9 +832,10 @@ impl WorkbenchState {
             return;
         };
 
-        let target_name = path
-            .file_name()
-            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let target_name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let verb = import_action_verb(path);
         self.begin_import_state(target_name.clone(), verb);
 
@@ -851,9 +879,10 @@ impl WorkbenchState {
             handle.update(move |state, tx| {
                 match res {
                     Ok((pages, first_rgba)) => {
-                        let title = input_path
-                            .file_stem()
-                            .map_or_else(|| "manga".to_string(), |s| s.to_string_lossy().into_owned());
+                        let title = input_path.file_stem().map_or_else(
+                            || "manga".to_string(),
+                            |s| s.to_string_lossy().into_owned(),
+                        );
                         let display_path = input_path.display().to_string();
                         state.finish_import_success(
                             title,
@@ -900,7 +929,10 @@ impl WorkbenchState {
             &self.project.config.work_dir,
             "INFO",
             "IMPORT_OK",
-            &format!("title={title}, pages={count}, source={}", input_path.display()),
+            &format!(
+                "title={title}, pages={count}, source={}",
+                input_path.display()
+            ),
         );
         if self.clean_if_exiting("post-import") {
             return;
@@ -934,7 +966,12 @@ impl WorkbenchState {
         self.transfer_current_item.clear();
         self.current_stage_label = "导入失败".to_string();
         self.status_line = message.clone();
-        crate::log::append_log(&self.project.config.work_dir, "ERROR", "IMPORT_ERR", &message);
+        crate::log::append_log(
+            &self.project.config.work_dir,
+            "ERROR",
+            "IMPORT_ERR",
+            &message,
+        );
     }
 
     fn import_input_path_sync(&mut self, path: &Path) {
@@ -1193,8 +1230,7 @@ impl WorkbenchState {
                 && !ticker_exit.load(Ordering::Relaxed)
             {
                 std::thread::sleep(Duration::from_millis(500));
-                if ticker_stop_thread.load(Ordering::Relaxed)
-                    || ticker_exit.load(Ordering::Relaxed)
+                if ticker_stop_thread.load(Ordering::Relaxed) || ticker_exit.load(Ordering::Relaxed)
                 {
                     break;
                 }
@@ -1222,8 +1258,8 @@ impl WorkbenchState {
                 let stage_text = stage.label_zh().to_string();
                 let snapshot = ev.page_snapshot;
                 let is_important = matches!(stage, PageStage::TypesetDone) && page_idx + 1 == total;
-                let due_ui_refresh = is_important
-                    || last_ui_push.elapsed() >= std::time::Duration::from_millis(150);
+                let due_ui_refresh =
+                    is_important || last_ui_push.elapsed() >= std::time::Duration::from_millis(150);
 
                 if !due_ui_refresh {
                     pending_pages.push((page_idx, snapshot, stage.clone(), ev.stage_elapsed));
@@ -1404,7 +1440,7 @@ impl WorkbenchState {
     pub fn stop_pipeline(&mut self) {
         if self.running {
             self.cancel_flag.store(true, Ordering::Relaxed);
-        self.setup_cancel.store(true, Ordering::Relaxed);
+            self.setup_cancel.store(true, Ordering::Relaxed);
             self.status_line = "正在停止流水线，当前步骤完成后立即中止…".to_string();
         }
     }
@@ -1529,7 +1565,8 @@ impl WorkbenchState {
                                 state.stage_pixels.set(w, h, rgba);
                             }
                             let save_note = state.maybe_save_project_json();
-                            state.status_line = format!("第 {} 页重翻并嵌字完成{save_note}", idx + 1);
+                            state.status_line =
+                                format!("第 {} 页重翻并嵌字完成{save_note}", idx + 1);
                             crate::log::append_log(
                                 &state.project.config.work_dir,
                                 "INFO",
@@ -1581,9 +1618,10 @@ impl WorkbenchState {
 
         let pages = self.project.pages.clone();
         let output_buf = output.to_path_buf();
-        let target_name = output
-            .file_name()
-            .map_or_else(|| output.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let target_name = output.file_name().map_or_else(
+            || output.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let total_pages = pages.len();
 
         self.exporting = true;
@@ -1613,7 +1651,8 @@ impl WorkbenchState {
                     state.transfer_loaded = p.completed;
                     state.transfer_total = p.total;
                     state.transfer_current_item = p.current_item.clone();
-                    state.status_line = format!("正在导出 {target}（{}/{} 页）…", p.completed, p.total);
+                    state.status_line =
+                        format!("正在导出 {target}（{}/{} 页）…", p.completed, p.total);
                     tx.instant();
                 });
             });
@@ -1627,7 +1666,8 @@ impl WorkbenchState {
                 match res {
                     Ok(written) => {
                         state.current_stage_label = "导出完成".to_string();
-                        state.status_line = format!("成功导出 {written} 页到 {}", output_buf.display());
+                        state.status_line =
+                            format!("成功导出 {written} 页到 {}", output_buf.display());
                         crate::log::append_log(
                             &state.project.config.work_dir,
                             "INFO",
@@ -1678,19 +1718,19 @@ impl WorkbenchState {
             type StageOutcome = (Option<(u32, u32, Vec<u8>)>, PreviewMode);
             let mut work = page;
             let outcome: Result<StageOutcome, manga_pipeline::PipelineError> = match stage {
-                    SingleStage::Bubbles => manga_pipeline::stage_bubbles(&mut work, &config)
-                        .map(|px| (Some(px), PreviewMode::Overlay)),
-                    SingleStage::TextLoc => manga_pipeline::stage_text_loc(&mut work, &config)
-                        .map(|px| (Some(px), PreviewMode::Overlay)),
-                    SingleStage::Ocr => manga_pipeline::stage_ocr(&mut work, &config)
-                        .map(|()| (None, PreviewMode::Overlay)),
-                    SingleStage::Inpaint => manga_pipeline::stage_inpaint(&mut work, &config)
-                        .map(|px| (Some(px), PreviewMode::Inpainted)),
-                    SingleStage::Translate => manga_pipeline::stage_translate(&mut work, &config, None)
-                        .map(|_| (None, PreviewMode::BestResult)),
-                    SingleStage::Typeset => manga_pipeline::stage_typeset(&mut work, &config)
-                        .map(|px| (Some(px), PreviewMode::Final)),
-                };
+                SingleStage::Bubbles => manga_pipeline::stage_bubbles(&mut work, &config)
+                    .map(|px| (Some(px), PreviewMode::Overlay)),
+                SingleStage::TextLoc => manga_pipeline::stage_text_loc(&mut work, &config)
+                    .map(|px| (Some(px), PreviewMode::Overlay)),
+                SingleStage::Ocr => manga_pipeline::stage_ocr(&mut work, &config)
+                    .map(|()| (None, PreviewMode::Overlay)),
+                SingleStage::Inpaint => manga_pipeline::stage_inpaint(&mut work, &config)
+                    .map(|px| (Some(px), PreviewMode::Inpainted)),
+                SingleStage::Translate => manga_pipeline::stage_translate(&mut work, &config, None)
+                    .map(|_| (None, PreviewMode::BestResult)),
+                SingleStage::Typeset => manga_pipeline::stage_typeset(&mut work, &config)
+                    .map(|px| (Some(px), PreviewMode::Final)),
+            };
 
             handle.update(move |state, tx| {
                 state.retranslating = false;
@@ -1902,10 +1942,9 @@ impl WorkbenchState {
 
     /// Dismisses the active settings toast immediately.
     pub fn dismiss_settings_toast(&mut self, now: f64) {
-        let _ = self.settings_toast.step(ToastEvent::Dismissed {
-            id: None,
-            now,
-        });
+        let _ = self
+            .settings_toast
+            .step(ToastEvent::Dismissed { id: None, now });
     }
 
     /// Pauses or resumes the 2-second toast auto-dismiss timer when hovering the toast region.
@@ -1955,7 +1994,8 @@ impl WorkbenchState {
     fn validate_numeric_field(&mut self, field: SettingField) -> Option<String> {
         match field {
             SettingField::BubbleThresh => {
-                let valid = parse_clamped_range(&self.bubble_thresh_input.text, 0.10, 0.95).is_some();
+                let valid =
+                    parse_clamped_range(&self.bubble_thresh_input.text, 0.10, 0.95).is_some();
                 self.bubble_thresh_invalid = !valid;
                 if valid {
                     None
@@ -2076,11 +2116,18 @@ impl WorkbenchState {
             return Ok(());
         }
         let app_settings = self.to_app_settings();
-        app_settings.save_to_file(&self.settings_path).map_err(|err| {
-            let msg = format!("写入 {} 失败：{err}", self.settings_path.display());
-            crate::log::append_log(&self.project.config.work_dir, "ERROR", "SETTINGS_SAVE_ERR", &msg);
-            msg
-        })
+        app_settings
+            .save_to_file(&self.settings_path)
+            .map_err(|err| {
+                let msg = format!("写入 {} 失败：{err}", self.settings_path.display());
+                crate::log::append_log(
+                    &self.project.config.work_dir,
+                    "ERROR",
+                    "SETTINGS_SAVE_ERR",
+                    &msg,
+                );
+                msg
+            })
     }
 
     /// Records one completed stage duration for a page from a pipeline progress event.
@@ -2100,7 +2147,11 @@ impl WorkbenchState {
             PageStage::TypesetDone => 5,
             _ => return,
         };
-        if let Some(entry) = self.page_timings.iter_mut().find(|t| t.page_index == page_index) {
+        if let Some(entry) = self
+            .page_timings
+            .iter_mut()
+            .find(|t| t.page_index == page_index)
+        {
             entry.name = name.to_string();
             entry.stages[slot] = Some(elapsed);
         } else {
@@ -2268,8 +2319,12 @@ impl WorkbenchState {
         let Some(receipt) = &self.install_receipt else {
             return;
         };
-        match manga_install::launch_apply_update(&staged, &receipt.install_dir, std::process::id(), true)
-        {
+        match manga_install::launch_apply_update(
+            &staged,
+            &receipt.install_dir,
+            std::process::id(),
+            true,
+        ) {
             Ok(()) => {
                 self.cleanup_on_exit();
                 tx.close_window();
@@ -2292,10 +2347,15 @@ impl WorkbenchState {
             .models_dir
             .join(manga_vision::deps::translation_model_rel_path())
             .is_file();
-        if !self.setup_include_translation && !local_mt_exists && self.engine_kind != EngineKind::RemoteOpenAi {
+        if !self.setup_include_translation
+            && !local_mt_exists
+            && self.engine_kind != EngineKind::RemoteOpenAi
+        {
             self.engine_kind = EngineKind::RemoteOpenAi;
             self.commit_setting_change(SettingField::EngineKind, tx);
-            self.status_line = "已进入工作台（未下载本地翻译模型，请在“设置 -> 翻译引擎”中确认远程 OpenAI 接口）".to_string();
+            self.status_line =
+                "已进入工作台（未下载本地翻译模型，请在“设置 -> 翻译引擎”中确认远程 OpenAI 接口）"
+                    .to_string();
         }
         self.setup_open = false;
     }
@@ -2363,7 +2423,8 @@ impl WorkbenchState {
                 match res {
                     Ok(()) => {
                         state.setup_error = None;
-                        state.setup_status = "所有已选依赖下载完成，点击“进入工作台”即可开始使用".to_string();
+                        state.setup_status =
+                            "所有已选依赖下载完成，点击“进入工作台”即可开始使用".to_string();
                         crate::log::append_log(
                             &state.project.config.work_dir,
                             "INFO",
@@ -2373,7 +2434,8 @@ impl WorkbenchState {
                     }
                     Err(manga_vision::VisionError::Cancelled) => {
                         state.setup_error = None;
-                        state.setup_status = "下载已暂停（已保留断点缓存，下次点击可继续）".to_string();
+                        state.setup_status =
+                            "下载已暂停（已保留断点缓存，下次点击可继续）".to_string();
                         crate::log::append_log(
                             &state.project.config.work_dir,
                             "INFO",
@@ -2384,7 +2446,8 @@ impl WorkbenchState {
                     Err(err) => {
                         let msg = err.to_string();
                         state.setup_error = Some(msg.clone());
-                        state.setup_status = "部分依赖下载失败，可切换镜像/检查代理后重试".to_string();
+                        state.setup_status =
+                            "部分依赖下载失败，可切换镜像/检查代理后重试".to_string();
                         crate::log::append_log(
                             &state.project.config.work_dir,
                             "ERROR",
@@ -2712,8 +2775,16 @@ fn describe_setting_change(
         ),
         SettingField::AutoCleanIntermediates => format!(
             "{label}：{} → {}",
-            if before.auto_clean_intermediates { "开启" } else { "关闭" },
-            if after.auto_clean_intermediates { "开启" } else { "关闭" }
+            if before.auto_clean_intermediates {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if after.auto_clean_intermediates {
+                "开启"
+            } else {
+                "关闭"
+            }
         ),
         SettingField::SetupFlavor => format!(
             "{label}：{} → {}",
@@ -2727,8 +2798,16 @@ fn describe_setting_change(
         ),
         SettingField::SetupIncludeTranslation => format!(
             "{label}：{} → {}",
-            if before.setup_include_translation { "开启" } else { "关闭" },
-            if after.setup_include_translation { "开启" } else { "关闭" }
+            if before.setup_include_translation {
+                "开启"
+            } else {
+                "关闭"
+            },
+            if after.setup_include_translation {
+                "开启"
+            } else {
+                "关闭"
+            }
         ),
     }
 }
