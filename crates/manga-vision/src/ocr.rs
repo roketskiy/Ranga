@@ -382,8 +382,13 @@ fn query_ocr_vlm(
 
 /// Joins multi-column `\n` breaks emitted by `PaddleOCR-VL-1.8-manga-ft` into one line.
 fn join_ocr_lines(raw: &str) -> String {
+    let cleaned = raw.replace('\r', "");
     let mut out = String::new();
-    for line in raw.replace('\r', "").lines().map(str::trim).filter(|s| !s.is_empty()) {
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
         if let (Some(prev), Some(next)) = (out.chars().last(), line.chars().next())
             && prev.is_ascii_alphanumeric()
             && next.is_ascii_alphanumeric()
