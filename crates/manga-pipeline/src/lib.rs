@@ -123,7 +123,7 @@ pub fn stage_text_loc(
     Ok((w, h, overlay.into_raw()))
 }
 
-/// Standalone Stage 3: recognizes located bubbles with `PaddleOCR-VL-1.6-manga-v6`.
+/// Standalone Stage 3: recognizes located bubbles with `PaddleOCR-VL-1.8-manga-ft`.
 pub fn stage_ocr(page: &mut PageDocument, config: &PipelineConfig) -> Result<(), PipelineError> {
     if page.bubbles.is_empty() || page.bubbles.iter().all(|b| b.lines.is_empty()) {
         let _preview = stage_text_loc(page, config)?;

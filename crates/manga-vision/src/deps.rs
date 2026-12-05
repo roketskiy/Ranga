@@ -368,20 +368,20 @@ const HF_MODEL_SPECS: [HfModelSpec; 7] = [
     },
     HfModelSpec {
         id: DependencyId::OcrVlmModel,
-        name: "日漫 OCR 主模型 (PaddleOCR-VL)",
-        description: "高精度识别日漫竖排与横排日文",
-        rel_path: "PaddleOCR-VL-1.6-manga-v6.gguf",
-        url: "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6.gguf",
-        expected_bytes: 935_768_384,
+        name: "日漫 OCR 主模型 (PaddleOCR-VL 1.8)",
+        description: "PaddleOCR-VL-1.8 日漫微调版 (Q8_0)，更快且抗幻觉更强",
+        rel_path: "PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf",
+        url: "https://huggingface.co/rroke/PaddleOCR-VL-1.8-manga-ft-GGUF/resolve/main/PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf",
+        expected_bytes: 498_309_152,
         optional: false,
     },
     HfModelSpec {
         id: DependencyId::OcrVlmMmproj,
         name: "OCR 视觉编码器 (mmproj)",
-        description: "配套 PaddleOCR-VL 的视觉投影权重",
-        rel_path: "PaddleOCR-VL-1.6-manga-v6-mmproj.gguf",
-        url: "https://huggingface.co/SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF/resolve/main/PaddleOCR-VL-1.6-manga-v6-mmproj.gguf",
-        expected_bytes: 881_770_208,
+        description: "配套 PaddleOCR-VL 1.8 的视觉投影权重",
+        rel_path: "PaddleOCR-VL-1.8-manga-ft-mmproj-BF16.gguf",
+        url: "https://huggingface.co/rroke/PaddleOCR-VL-1.8-manga-ft-GGUF/resolve/main/PaddleOCR-VL-1.8-manga-ft-mmproj-BF16.gguf",
+        expected_bytes: 881_769_760,
         optional: false,
     },
     HfModelSpec {
@@ -408,6 +408,8 @@ const DEPS_MANIFEST_FILE: &str = ".ranga-deps-manifest.json";
 
 /// Legacy v0.1.0 local translation filenames recognized when migrating installs without a manifest.
 const KNOWN_LEGACY_TRANSLATION_MODELS: &[&str] = &["Hy-MT3-1.8B-Q8_0.gguf"];
+const KNOWN_LEGACY_OCR_MODELS: &[&str] = &["PaddleOCR-VL-1.6-manga-v6.gguf"];
+const KNOWN_LEGACY_OCR_MMPROJS: &[&str] = &["PaddleOCR-VL-1.6-manga-v6-mmproj.gguf"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct DepsManifest {
@@ -1126,8 +1128,14 @@ where
                 drop(std::fs::remove_file(models_dir.join(old_rel)));
             }
         }
-    } else if spec.id == DependencyId::HyMt3Translate {
-        for &legacy_rel in KNOWN_LEGACY_TRANSLATION_MODELS {
+    } else {
+        let legacy_names: &[&str] = match spec.id {
+            DependencyId::HyMt3Translate => KNOWN_LEGACY_TRANSLATION_MODELS,
+            DependencyId::OcrVlmModel => KNOWN_LEGACY_OCR_MODELS,
+            DependencyId::OcrVlmMmproj => KNOWN_LEGACY_OCR_MMPROJS,
+            _ => &[],
+        };
+        for &legacy_rel in legacy_names {
             if legacy_rel != spec.rel_path {
                 drop(std::fs::remove_file(models_dir.join(legacy_rel)));
             }

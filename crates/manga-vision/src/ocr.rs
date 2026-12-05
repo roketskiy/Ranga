@@ -1,4 +1,4 @@
-//! Stage 3: Japanese manga recognition using `PaddleOCR-VL-1.6-manga-v6` via `llama-server`.
+//! Stage 3: Japanese manga recognition using `PaddleOCR-VL-1.8-manga-ft` via `llama-server`.
 
 use std::io::Cursor;
 use std::net::SocketAddr;
@@ -45,7 +45,7 @@ impl Drop for OcrSessions {
 }
 
 impl OcrSessions {
-    /// Starts a local multimodal `llama-server` hosting `PaddleOCR-VL-1.6-manga-v6`.
+    /// Starts a local multimodal `llama-server` hosting `PaddleOCR-VL-1.8-manga-ft`.
     pub fn load(models: &ModelPaths) -> Result<Self, VisionError> {
         if !models.ocr_vlm_model.is_file() {
             return Err(VisionError::OcrServer(format!(
@@ -351,7 +351,7 @@ fn query_ocr_vlm(
     let req = Request {
         model: "paddleocr-vl",
         temperature: 0.0,
-        max_tokens: 256,
+        max_tokens: 128,
         messages: [Message {
             role: "user",
             content: [
@@ -377,7 +377,22 @@ fn query_ocr_vlm(
         .next()
         .and_then(|c| c.message.content)
         .unwrap_or_default();
-    Ok(raw.replace('\r', "").trim().to_string())
+    Ok(join_ocr_lines(&raw))
+}
+
+/// Joins multi-column `\n` breaks emitted by `PaddleOCR-VL-1.8-manga-ft` into one line.
+fn join_ocr_lines(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.replace('\r', "").lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if let (Some(prev), Some(next)) = (out.chars().last(), line.chars().next())
+            && prev.is_ascii_alphanumeric()
+            && next.is_ascii_alphanumeric()
+        {
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn encode_base64(input: &[u8]) -> String {

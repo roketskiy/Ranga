@@ -28,7 +28,7 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 | 显存 | 全套离线流程（含本地 `PaddleOCR-VL` 与 `Hy-MT3-1.8B`）推荐 6 GB 及以上显存（已于 RTX 4050 6 GB 实测）；若改用远程 OpenAI 接口并跳过本地翻译模型，最低约 4 GB 显存即可运行 |
 | 系统内存 | 推荐 16 GB 及以上内存用于多页图像缓存与模型加载（最低 8 GB） |
 | VC++ 运行库 | Microsoft Visual C++ 2015-2022 Redistributable (x64)，若本机缺失则由安装程序在安装阶段自动下载补装 |
-| 磁盘空间 | 下载总计 5.81 GiB（解压后约 6.5 GB，含 CUDA 运行库、推理框架与全套模型）；若改用 DirectML 与 Vulkan 并跳过本地翻译模型，下载总计 2.12 GiB |
+| 磁盘空间 | 下载总计 5.46 GiB（解压后约 6.1 GB，含 CUDA 运行库、推理框架与全套模型）；若改用 DirectML 与 Vulkan 并跳过本地翻译模型，下载总计 1.76 GiB |
 
 ### 显存调度与实测速度参考
 
@@ -58,7 +58,7 @@ Ranga 是一个基于 Rust 编写的 Windows 原生日本漫画自动翻译工�
 | :--- | :--- | :--- |
 | 1. 气泡检测与分割 | 识别对话气泡与框外文本区域，提取气泡精确轮廓掩膜 | `bubble-det.onnx` (RT-DETR) 与 `bubble-seg.onnx` (YOLO-Seg)，经由 ONNX Runtime 运行 |
 | 2. 文字行定位 | 定位文字行并估计倾斜角度，按宽度阈值过滤注音假名 | `ppocrv6-medium-det.onnx` (PP-OCRv6 medium)，经由 ONNX Runtime 运行 |
-| 3. 日漫 OCR | 识别竖排与横排日文漫画文本内容 | `PaddleOCR-VL-1.6-manga-v6.gguf` 与配套 `mmproj`，经由 `llama-server` 运行 |
+| 3. 日漫 OCR | 识别竖排与横排日文漫画文本内容 | `PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf` 与配套 `mmproj`，经由 `llama-server` 运行 |
 | 4. 背景擦除修补 | 擦除原始日文，按气泡特征自适应纯色填充或神经网络修补网点背景 | `lama-manga-dynamic.onnx` (LaMa)，经由 ONNX Runtime 运行 |
 | 5. 日译中翻译 | 通过单一选定引擎将日文译为中文并应用术语表替换 | 本地 `Hy-MT3-1.8B-Q8_0.gguf` (`llama-server`) 或远程 OpenAI API |
 | 6. 竖横排嵌字与导出 | 在气泡安全框内自适应排版中文，合成图像并导出目标格式 | 内嵌字体 `LXGWMarkerGothic-Regular.ttf`，经由 `swash` 与 `skrifa` 渲染 |
@@ -113,8 +113,8 @@ CUDA 12.9 与 cuDNN 9 运行库直接从 PyPI 上的 NVIDIA 官方 Windows `.whl
 	├── bubble-det.onnx
 	├── bubble-seg.onnx
 ├── ppocrv6-medium-det.onnx
-	├── PaddleOCR-VL-1.6-manga-v6.gguf
-	├── PaddleOCR-VL-1.6-manga-v6-mmproj.gguf
+	├── PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf
+	├── PaddleOCR-VL-1.8-manga-ft-mmproj-BF16.gguf
 	├── lama-manga-dynamic.onnx
 	└── Hy-MT3-1.8B-Q8_0.gguf      # 可选本地翻译模型
 ```
@@ -178,7 +178,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Bundl
 
 - 桌面图形界面基于 [anomalyco/rune](https://github.com/anomalyco/rune)。
 - 模型推理基于 [ort](https://github.com/pykeio/ort) 与 [llama.cpp](https://github.com/ggml-org/llama.cpp)。
-- 视觉与翻译模型权重来自 `ogkalu/comic-text-and-bubble-detector`、`NeuronCState/manga109-segmentation-bubble-onnx`、`Kellenok/PP-OCRv6_manga`、`SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF`、`ogkalu/lama-manga-onnx-dynamic` 与 `tencent/Hy-MT3-1.8B-GGUF`。
+- 视觉与翻译模型权重来自 `ogkalu/comic-text-and-bubble-detector`、`NeuronCState/manga109-segmentation-bubble-onnx`、`Kellenok/PP-OCRv6_manga`、`rroke/PaddleOCR-VL-1.8-manga-ft-GGUF`（转换自 `sorryhyun/paddleocr-vl-1.8-manga-ft`）、`ogkalu/lama-manga-onnx-dynamic` 与 `tencent/Hy-MT3-1.8B-GGUF`。
 - 嵌字默认字体使用 `crates/manga-typeset/assets` 中内嵌的 `LXGWMarkerGothic-Regular.ttf`。
 
 本项目采用 Apache License 2.0 开源协议，详见 [Cargo.toml](Cargo.toml)。

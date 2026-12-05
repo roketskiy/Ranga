@@ -28,7 +28,7 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 | VRAM | 6 GB or more recommended for full offline mode (verified on RTX 4050 Laptop 6 GB); 4 GB minimum when skipping local `Hy-MT3-1.8B` for remote API translation |
 | System memory | 16 GB RAM recommended for multi-page image buffers and VLM/LLM sessions (8 GB minimum) |
 | Visual C++ runtime | Microsoft Visual C++ 2015-2022 Redistributable (x64), installed on demand by the setup program if missing |
-| Disk space | About 5.81 GiB download (around 6.5 GB extracted) for CUDA runtime, frameworks, and all models including `Hy-MT3-1.8B`, or 2.12 GiB download for DirectML and Vulkan without `Hy-MT3-1.8B` |
+| Disk space | About 5.46 GiB download (around 6.1 GB extracted) for CUDA runtime, frameworks, and all models including `Hy-MT3-1.8B`, or 1.76 GiB download for DirectML and Vulkan without `Hy-MT3-1.8B` |
 
 ### Runtime memory design and measured speed
 
@@ -58,7 +58,7 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 | :--- | :--- | :--- |
 | 1. Bubble detection | Locate speech bubbles and external text regions, and extract bubble masks | `bubble-det.onnx` (RT-DETR) and `bubble-seg.onnx` (YOLO-Seg) via ONNX Runtime |
 | 2. Text line location | Find text lines and estimate their skew, filtering small furigana by width ratio | `ppocrv6-medium-det.onnx` (PP-OCRv6 medium) via ONNX Runtime |
-| 3. Manga OCR | Recognize vertical and horizontal Japanese manga text | `PaddleOCR-VL-1.6-manga-v6.gguf` and `mmproj` via `llama-server` |
+| 3. Manga OCR | Recognize vertical and horizontal Japanese manga text | `PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf` and `mmproj` via `llama-server` |
 | 4. Inpainting | Erase original Japanese text with adaptive fill or neural inpainting | `lama-manga-dynamic.onnx` (LaMa) via ONNX Runtime |
 | 5. Translation | Translate extracted text to Chinese using one active engine | Local `Hy-MT3-1.8B-Q8_0.gguf` via `llama-server` or remote OpenAI API |
 | 6. Typesetting and export | Render Chinese vertical or horizontal text into bubble safe boxes and pack output | Embedded `LXGWMarkerGothic-Regular.ttf` via `swash` and `skrifa` |
@@ -113,8 +113,8 @@ Ranga downloads CUDA 12.9 and cuDNN 9 from NVIDIA's official Windows `.whl` pack
 	├── bubble-det.onnx
 	├── bubble-seg.onnx
 ├── ppocrv6-medium-det.onnx
-	├── PaddleOCR-VL-1.6-manga-v6.gguf
-	├── PaddleOCR-VL-1.6-manga-v6-mmproj.gguf
+	├── PaddleOCR-VL-1.8-manga-ft-Q8_0.gguf
+	├── PaddleOCR-VL-1.8-manga-ft-mmproj-BF16.gguf
 	├── lama-manga-dynamic.onnx
 	└── Hy-MT3-1.8B-Q8_0.gguf      # Optional local translation model
 ```
@@ -178,7 +178,7 @@ This project uses the following open-source frameworks and pre-trained models:
 
 - Desktop UI built with [anomalyco/rune](https://github.com/anomalyco/rune).
 - ONNX execution via [ort](https://github.com/pykeio/ort) and VLM/LLM inference via [llama.cpp](https://github.com/ggml-org/llama.cpp).
-- Detection, segmentation, OCR, inpainting, and translation models from `ogkalu/comic-text-and-bubble-detector`, `NeuronCState/manga109-segmentation-bubble-onnx`, `Kellenok/PP-OCRv6_manga`, `SkyGazerZ/PaddleOCR-VL-1.6-manga-v6-GGUF`, `ogkalu/lama-manga-onnx-dynamic`, and `tencent/Hy-MT3-1.8B-GGUF`.
+- Detection, segmentation, OCR, inpainting, and translation models from `ogkalu/comic-text-and-bubble-detector`, `NeuronCState/manga109-segmentation-bubble-onnx`, `Kellenok/PP-OCRv6_manga`, `rroke/PaddleOCR-VL-1.8-manga-ft-GGUF` (converted from `sorryhyun/paddleocr-vl-1.8-manga-ft`), `ogkalu/lama-manga-onnx-dynamic`, and `tencent/Hy-MT3-1.8B-GGUF`.
 - Default typesetting font `LXGWMarkerGothic-Regular.ttf` bundled in `crates/manga-typeset/assets`.
 
 Licensed under the Apache License, Version 2.0. See [Cargo.toml](Cargo.toml).
