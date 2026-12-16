@@ -13,6 +13,7 @@ use manga_core::AppSettings;
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
 use manga_core::EngineChoice;
+use manga_core::ExportQuality;
 use manga_core::HfMirrorChoice;
 use manga_core::PageDocument;
 use manga_core::PageStage;
@@ -138,6 +139,7 @@ pub enum SettingField {
     TextThresh,
     FontScale,
     AutoCleanIntermediates,
+    ExportQuality,
     SetupFlavor,
     SetupHfPolicy,
     SetupIncludeTranslation,
@@ -158,6 +160,7 @@ impl SettingField {
             Self::TextThresh => "文字阈值",
             Self::FontScale => "字号倍率",
             Self::AutoCleanIntermediates => "自动清理中间产物",
+            Self::ExportQuality => "导出画质",
             Self::SetupFlavor => "加速方案",
             Self::SetupHfPolicy => "HuggingFace 下载源",
             Self::SetupIncludeTranslation => "下载本地翻译模型",
@@ -181,6 +184,7 @@ pub struct SettingsSnapshot {
     pub text_det_thresh: f32,
     pub default_font_scale: f32,
     pub auto_clean_intermediates: bool,
+    pub export_quality: ExportQuality,
     pub setup_flavor: RuntimeFlavor,
     pub setup_hf_policy: HfSourcePolicy,
     pub setup_include_translation: bool,
@@ -364,7 +368,8 @@ pub struct WorkbenchState {
     pub inspector_pane: PaneState,
     pub settings_open: bool,
     pub settings_category: SettingsCategory,
-    pub settings_engine_menu_open: bool,
+    pub settings_menu_open: bool,
+    pub export_quality: ExportQuality,
     pub timing_panel_open: bool,
     pub page_timings: Vec<PageTiming>,
     pub auto_clean_intermediates: bool,
@@ -553,6 +558,7 @@ impl WorkbenchState {
             text_det_thresh: config.text_det_thresh,
             default_font_scale: config.default_font_scale,
             auto_clean_intermediates: auto_clean,
+            export_quality: loaded_settings.export_quality,
             setup_flavor,
             setup_hf_policy,
             setup_include_translation,
@@ -610,7 +616,8 @@ impl WorkbenchState {
             inspector_pane: PaneState::new(340.0).range(280.0, 480.0),
             settings_open: false,
             settings_category: SettingsCategory::default(),
-            settings_engine_menu_open: false,
+            settings_menu_open: false,
+            export_quality: loaded_settings.export_quality,
             timing_panel_open: false,
             page_timings: Vec::new(),
             auto_clean_intermediates: auto_clean,
@@ -1604,8 +1611,15 @@ impl WorkbenchState {
             return;
         }
 
+        let quality = self.export_quality;
         let Some(handle) = self.handle.clone() else {
-            match manga_core::export_pages(&self.project.pages, output, fmt) {
+            match manga_core::export_pages_with_quality(
+                &self.project.pages,
+                output,
+                fmt,
+                quality,
+                |_| {},
+            ) {
                 Ok(written) => {
                     self.status_line = format!("成功导出 {written} 页到 {}", output.display());
                 }
@@ -1637,25 +1651,26 @@ impl WorkbenchState {
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
 
-            let res = manga_core::export_pages_with_progress(&pages, &output_buf, fmt, |p| {
-                let due = p.completed == 1
-                    || (p.total > 0 && p.completed == p.total)
-                    || last_push.elapsed() >= std::time::Duration::from_millis(80);
-                if !due {
-                    return;
-                }
-                last_push = std::time::Instant::now();
-                let h = handle.clone();
-                let target = target_name.clone();
-                h.update(move |state, tx| {
-                    state.transfer_loaded = p.completed;
-                    state.transfer_total = p.total;
-                    state.transfer_current_item = p.current_item.clone();
-                    state.status_line =
-                        format!("正在导出 {target}（{}/{} 页）…", p.completed, p.total);
-                    tx.instant();
+            let res =
+                manga_core::export_pages_with_quality(&pages, &output_buf, fmt, quality, |p| {
+                    let due = p.completed == 1
+                        || (p.total > 0 && p.completed == p.total)
+                        || last_push.elapsed() >= std::time::Duration::from_millis(80);
+                    if !due {
+                        return;
+                    }
+                    last_push = std::time::Instant::now();
+                    let h = handle.clone();
+                    let target = target_name.clone();
+                    h.update(move |state, tx| {
+                        state.transfer_loaded = p.completed;
+                        state.transfer_total = p.total;
+                        state.transfer_current_item = p.current_item.clone();
+                        state.status_line =
+                            format!("正在导出 {target}（{}/{} 页）…", p.completed, p.total);
+                        tx.instant();
+                    });
                 });
-            });
 
             handle.update(move |state, tx| {
                 state.exporting = false;
@@ -2049,6 +2064,7 @@ impl WorkbenchState {
             text_det_thresh: self.project.config.text_det_thresh,
             default_font_scale: self.project.config.default_font_scale,
             auto_clean_intermediates: self.auto_clean_intermediates,
+            export_quality: self.export_quality,
             setup_flavor: self.setup_flavor,
             setup_hf_policy: self.setup_hf_policy,
             setup_include_translation: self.setup_include_translation,
@@ -2072,6 +2088,7 @@ impl WorkbenchState {
         self.project.config.text_det_thresh = snap.text_det_thresh;
         self.project.config.default_font_scale = snap.default_font_scale;
         self.auto_clean_intermediates = snap.auto_clean_intermediates;
+        self.export_quality = snap.export_quality;
         self.apply_auto_clean_status_log();
         let setup_changed = self.setup_flavor != snap.setup_flavor
             || self.setup_include_translation != snap.setup_include_translation;
@@ -2105,6 +2122,7 @@ impl WorkbenchState {
             text_det_thresh: self.project.config.text_det_thresh,
             default_font_scale: self.project.config.default_font_scale,
             auto_clean_intermediates: self.auto_clean_intermediates,
+            export_quality: self.export_quality,
             setup_flavor: Some(flavor_to_acceleration(self.setup_flavor)),
             setup_hf_policy: hf_policy_to_mirror(self.setup_hf_policy),
             setup_include_translation: Some(self.setup_include_translation),
@@ -2194,7 +2212,7 @@ impl WorkbenchState {
     pub fn open_dependency_setup(&mut self, refresh: bool) {
         self.setup_open = true;
         self.settings_open = false;
-        self.settings_engine_menu_open = false;
+        self.settings_menu_open = false;
         self.setup_flavor_menu_open = false;
         self.setup_hf_menu_open = false;
         if refresh {
@@ -2767,6 +2785,11 @@ fn describe_setting_change(
             "{label}：{} → {}",
             format_setting_float(before.text_det_thresh),
             format_setting_float(after.text_det_thresh)
+        ),
+        SettingField::ExportQuality => format!(
+            "{} → {}",
+            crate::views::quality_label(before.export_quality),
+            crate::views::quality_label(after.export_quality)
         ),
         SettingField::FontScale => format!(
             "{label}：{} → {}",

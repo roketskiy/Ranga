@@ -14,6 +14,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::CoreError;
+use crate::ExportQuality;
 use crate::PageDocument;
 use crate::PageStage;
 
@@ -412,6 +413,26 @@ pub fn export_pages_with_progress<F>(
     pages: &[PageDocument],
     output_path: &Path,
     format: ArchiveFormat,
+    on_progress: F,
+) -> Result<usize, CoreError>
+where
+    F: FnMut(ImportProgress),
+{
+    export_pages_with_quality(
+        pages,
+        output_path,
+        format,
+        ExportQuality::default(),
+        on_progress,
+    )
+}
+
+/// Exports one encoded page at a time, reporting its actual file name after writing.
+pub fn export_pages_with_quality<F>(
+    pages: &[PageDocument],
+    output_path: &Path,
+    format: ArchiveFormat,
+    quality: ExportQuality,
     mut on_progress: F,
 ) -> Result<usize, CoreError>
 where
@@ -421,26 +442,14 @@ where
         return Err(CoreError::EmptyInput(output_path.to_path_buf()));
     }
     match format {
-        ArchiveFormat::Folder => export_folder(pages, output_path, &mut on_progress),
-        ArchiveFormat::Zip | ArchiveFormat::Cbz => export_zip(pages, output_path, &mut on_progress),
+        ArchiveFormat::Folder => export_folder(pages, output_path, quality, &mut on_progress),
+        ArchiveFormat::Zip | ArchiveFormat::Cbz => {
+            export_zip(pages, output_path, quality, &mut on_progress)
+        }
     }
 }
 
-fn best_page_artifact(page: &PageDocument) -> PathBuf {
-    let raw = page
-        .rendered_image_path
-        .as_deref()
-        .or(page.inpainted_image_path.as_deref())
-        .unwrap_or(&page.source_image_path);
-    crate::resolve_path_from_root(raw)
-}
-
-fn export_entry_name(index: usize, page: &PageDocument, src_file: &Path) -> String {
-    let ext = src_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty())
-        .unwrap_or("png");
+fn export_entry_name(index: usize, page: &PageDocument, ext: &str) -> String {
     let stem = Path::new(&page.name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -452,6 +461,7 @@ fn export_entry_name(index: usize, page: &PageDocument, src_file: &Path) -> Stri
 fn export_folder<F>(
     pages: &[PageDocument],
     output_dir: &Path,
+    quality: ExportQuality,
     on_progress: &mut F,
 ) -> Result<usize, CoreError>
 where
@@ -464,10 +474,11 @@ where
     let total = pages.len();
     let mut count = 0;
     for (idx, page) in pages.iter().enumerate() {
-        let src = best_page_artifact(page);
-        let entry_name = export_entry_name(idx, page, &src);
+        let image = crate::export_image::prepare(page, quality)?;
+        let entry_name = export_entry_name(idx, page, &image.extension);
         let dest = output_dir.join(&entry_name);
-        std::fs::copy(&src, &dest).map_err(|source| CoreError::Io { path: dest, source })?;
+        std::fs::write(&dest, &image.bytes)
+            .map_err(|source| CoreError::Io { path: dest, source })?;
         count += 1;
         on_progress(ImportProgress {
             completed: count,
@@ -481,6 +492,7 @@ where
 fn export_zip<F>(
     pages: &[PageDocument],
     output_file: &Path,
+    quality: ExportQuality,
     on_progress: &mut F,
 ) -> Result<usize, CoreError>
 where
@@ -513,21 +525,28 @@ where
             source,
         })?;
         let mut writer = ZipWriter::new(BufWriter::new(file));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let total = pages.len();
         let mut count = 0;
         for (idx, page) in pages.iter().enumerate() {
-            let src = best_page_artifact(page);
-            let entry_name = export_entry_name(idx, page, &src);
-            let bytes = std::fs::read(&src).map_err(|source| CoreError::Io {
-                path: src.clone(),
-                source,
-            })?;
-            writer.start_file(&entry_name, options)?;
-            writer.write_all(&bytes).map_err(|source| CoreError::Io {
-                path: tmp_file.clone(),
-                source,
-            })?;
+            let image = crate::export_image::prepare(page, quality)?;
+            let entry_name = export_entry_name(idx, page, &image.extension);
+            let method = if image.extension.eq_ignore_ascii_case("jpg")
+                || image.extension.eq_ignore_ascii_case("jpeg")
+            {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            writer.start_file(
+                &entry_name,
+                SimpleFileOptions::default().compression_method(method),
+            )?;
+            writer
+                .write_all(&image.bytes)
+                .map_err(|source| CoreError::Io {
+                    path: tmp_file.clone(),
+                    source,
+                })?;
             count += 1;
             on_progress(ImportProgress {
                 completed: count,

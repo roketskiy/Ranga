@@ -18,6 +18,7 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("archive-roundtrip") => cmd_archive_roundtrip(&args[2..]),
         Some("translate") => cmd_translate(&args[2..]),
+        Some("export") => cmd_export(&args[2..]),
         Some("stage-bubbles") => cmd_stage_bubbles(&args[2..]),
         Some("stage-textloc") => cmd_stage_textloc(&args[2..]),
         Some("stage-ocr") => cmd_stage_ocr(&args[2..]),
@@ -37,7 +38,10 @@ fn print_usage() {
     println!("ranga-cli 命令行与分阶段测试接口:");
     println!("  archive-roundtrip <input> <output>");
     println!(
-        "  translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url]"
+        "  translate <input.(png|dir|zip|cbz)> <output.(dir|zip|cbz)> [remote_openai_base_url] [--quality smart|high|compact|lossless]"
+    );
+    println!(
+        "  export <project.json> <output.(dir|zip|cbz)> [--quality smart|high|compact|lossless]"
     );
     println!("  stage-bubbles <image|page.json> <out_dir> [--thresh 0.45] [--no-yolo-seg]");
     println!("  stage-textloc <page.json|image> <out_dir> [--thresh 0.2] [--furigana-ratio 0.52]");
@@ -77,6 +81,35 @@ fn cmd_archive_roundtrip(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_quality(args: &[String]) -> anyhow::Result<manga_core::ExportQuality> {
+    use manga_core::ExportQuality;
+    match args {
+        [] => Ok(ExportQuality::default()),
+        [flag, value] if flag == "--quality" => match value.as_str() {
+            "smart" => Ok(ExportQuality::Smart),
+            "high" => Ok(ExportQuality::High),
+            "compact" => Ok(ExportQuality::Compact),
+            "lossless" => Ok(ExportQuality::Lossless),
+            _ => anyhow::bail!("未知导出画质：{value}"),
+        },
+        _ => anyhow::bail!("请使用 --quality smart|high|compact|lossless"),
+    }
+}
+
+fn cmd_export(args: &[String]) -> anyhow::Result<()> {
+    let [input, output, flags @ ..] = args else {
+        anyhow::bail!("export <project.json> <output> [--quality smart|high|compact|lossless]");
+    };
+    let quality = parse_quality(flags)?;
+    let project = manga_core::ProjectState::load_from_file(std::path::Path::new(input))?;
+    let output = PathBuf::from(output);
+    let fmt = ArchiveFormat::from_output_path(&output);
+    let written =
+        manga_core::export_pages_with_quality(&project.pages, &output, fmt, quality, |_| {})?;
+    println!("Exported {written} pages to {}", output.display());
+    Ok(())
+}
+
 fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
     let input = PathBuf::from(
         args.first()
@@ -86,7 +119,8 @@ fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
         args.get(1)
             .ok_or_else(|| anyhow::anyhow!("missing output path"))?,
     );
-    let remote_url = args.get(2).cloned();
+    let remote_url = args.get(2).filter(|s| !s.starts_with("--")).cloned();
+    let quality = parse_quality(&args[2 + usize::from(remote_url.is_some())..])?;
     let remote_key = std::env::var("RANGA_OPENAI_API_KEY").unwrap_or_default();
     let remote_model =
         std::env::var("RANGA_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
@@ -133,7 +167,8 @@ fn cmd_translate(args: &[String]) -> anyhow::Result<()> {
 
     project.save_to_file(&work_dir.join("project.json"))?;
     let fmt = ArchiveFormat::from_output_path(&output);
-    let written = manga_core::export_pages(&project.pages, &output, fmt)?;
+    let written =
+        manga_core::export_pages_with_quality(&project.pages, &output, fmt, quality, |_| {})?;
     println!(
         "Exported {written} translated pages to {}",
         output.display()

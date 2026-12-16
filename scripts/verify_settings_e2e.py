@@ -343,6 +343,31 @@ def step4_verify_restart_persistence() -> None:
     print("PASS: step 4 (fresh restart restores all persisted settings)")
 
 
+def step5_export_quality() -> None:
+    saved = read_settings_json()
+    saved.pop('export_quality', None)
+    SETTINGS_PATH.write_text(json.dumps(saved), encoding='utf-8')
+    nav = [{"t": 0.05, "type": "tap", "key": "settings-nav-General"}]
+    trigger = {"t": 0.2, "type": "tap", "key": "settings-export-quality-trigger"}
+
+    def capture(name: str, actions: list[dict]) -> dict:
+        script = write_script(name, actions + [{"t": 0.9, "type": "mark", "name": "ready"}])
+        tree = OUT_DIR / f"{name}.json.tree"
+        run_ranga(["--script", str(script), "--at", "mark:ready", "--tree", str(tree),
+                   "--snap", str(OUT_DIR / f"{name}.png")])
+        return load_tree(tree)
+
+    menu = capture('quality-menu', nav + [trigger])
+    for name in ['智能（推荐）', '高画质', '极致压缩', '无损']:
+        assert find_node(menu, name=name), name
+    x, y = bounds_center(find_node(menu, name='无损'))
+    capture('quality-selected', nav + [trigger, {"t": 0.45, "type": "tap", "x": x, "y": y}])
+    assert read_settings_json()['export_quality'] == 'Lossless'
+    restarted = capture('quality-restart', nav)
+    assert 'PNG' in str(restarted) and '逐像素' in str(restarted)
+    print('PASS: export quality menu, migration and restart')
+
+
 def main() -> None:
     if not EXE_PATH.is_file():
         print(f"Missing {EXE_PATH}; build Ranga first.", file=sys.stderr)
@@ -355,6 +380,7 @@ def main() -> None:
     step2_edit_settings_and_verify_2s_toast(remote_xy)
     step3_verify_undo_and_invalid_input()
     step4_verify_restart_persistence()
+    step5_export_quality()
     print(f"ALL SETTINGS E2E CHECKS PASSED. Artifacts at {OUT_DIR}")
 
 

@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod error;
+mod export_image;
 pub mod model;
 pub mod settings;
 
@@ -11,11 +12,13 @@ pub use archive::ArchiveFormat;
 pub use archive::ImportProgress;
 pub use archive::export_pages;
 pub use archive::export_pages_with_progress;
+pub use archive::export_pages_with_quality;
 pub use archive::import_source;
 pub use archive::import_source_with_progress;
 pub use archive::natural_cmp;
 pub use archive::sanitize_filename_component;
 pub use error::CoreError;
+pub use export_image::ExportQuality;
 pub use model::BubbleKind;
 pub use model::BubbleRegion;
 pub use model::DEFAULT_TRANSLATION_MODEL_FILENAME;

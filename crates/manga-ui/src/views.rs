@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use manga_core::ArchiveFormat;
 use manga_core::BubbleKind;
+use manga_core::ExportQuality;
 use manga_core::PageStage;
 use manga_core::TextOrientation;
 use manga_vision::deps::DepItemState;
@@ -96,7 +97,7 @@ static CLOCK: Icon = Icon {
 pub fn on_key(s: &mut WorkbenchState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.settings_open {
         s.settings_open = false;
-        s.settings_engine_menu_open = false;
+        s.settings_menu_open = false;
         return true;
     }
     if ev.key == Key::Escape && s.setup_open && (s.setup_flavor_menu_open || s.setup_hf_menu_open) {
@@ -504,12 +505,15 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
             }
         });
     };
+    let quality = quality_label(state.export_quality);
+    let archive_hint = format!("导出 CBZ / ZIP · {quality}（设置 → 常规 → 导出画质）");
+    let folder_hint = format!("导出图片到目录 · {quality}（设置 → 常规 → 导出画质）");
     let export_hint = if state.project.pages.is_empty() {
         "请先导入漫画后再导出 CBZ / ZIP"
     } else if busy {
         "请等待当前任务结束后再导出"
     } else {
-        "导出翻译后的 CBZ / ZIP 漫画包"
+        archive_hint.as_str()
     };
     let export_archive = if compact {
         IconButton::new(&oc::DOWNLOAD)
@@ -534,7 +538,7 @@ fn build_toolbar(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Toolba
         .control_size(ControlSize::Regular)
         .disabled(!can_export)
         .help(if can_export {
-            "导出 PNG 图片到目录"
+            folder_hint.as_str()
         } else {
             export_hint
         })
@@ -896,7 +900,7 @@ fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
         .hover_fill(c.hover)
         .on_press(|s: &mut WorkbenchState| {
             s.settings_open = false;
-            s.settings_engine_menu_open = false;
+            s.settings_menu_open = false;
         })
         .child(
             icon(&oc::ARROW_LEFT, 14.0)
@@ -943,7 +947,7 @@ fn build_settings_nav(state: &WorkbenchState, k: &Kit) -> El {
                 .hover_fill(c.hover)
                 .on_press(move |s: &mut WorkbenchState| {
                     s.settings_category = category;
-                    s.settings_engine_menu_open = false;
+                    s.settings_menu_open = false;
                 })
                 .child(
                     icon(glyph, 14.0)
@@ -980,7 +984,7 @@ fn build_settings_content(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) 
     let rows = match state.settings_category {
         SettingsCategory::Engine => build_engine_rows(state, k, menus),
         SettingsCategory::Thresholds => build_threshold_rows(state, k),
-        SettingsCategory::General => build_general_rows(state, k),
+        SettingsCategory::General => build_general_rows(state, k, menus),
     };
 
     let body = col()
@@ -1022,15 +1026,15 @@ fn build_engine_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Ve
         .menu_width(170.0)
         .placement(Placement::BottomStart)
         .current(Some(engine_labels[engine_idx]))
-        .open(state.settings_engine_menu_open)
+        .open(state.settings_menu_open)
         .on_toggle(|s: &mut WorkbenchState| {
-            s.settings_engine_menu_open = !s.settings_engine_menu_open;
+            s.settings_menu_open = !s.settings_menu_open;
         })
         .on_close(|s: &mut WorkbenchState| {
-            s.settings_engine_menu_open = false;
+            s.settings_menu_open = false;
         })
         .on_choose(|s: &mut WorkbenchState, label, tx| {
-            s.settings_engine_menu_open = false;
+            s.settings_menu_open = false;
             s.engine_kind = if label == "远程 OpenAI" {
                 EngineKind::RemoteOpenAi
             } else {
@@ -1175,8 +1179,51 @@ fn build_threshold_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
     ]
 }
 
-fn build_general_rows(state: &WorkbenchState, k: &Kit) -> Vec<El> {
+pub(crate) fn quality_label(quality: ExportQuality) -> &'static str {
+    match quality {
+        ExportQuality::Smart => "智能（推荐）",
+        ExportQuality::High => "高画质",
+        ExportQuality::Compact => "极致压缩",
+        ExportQuality::Lossless => "无损",
+    }
+}
+
+fn build_general_rows(state: &WorkbenchState, k: &Kit, menus: &mut Vec<El>) -> Vec<El> {
+    const QUALITIES: [ExportQuality; 4] = [
+        ExportQuality::Smart,
+        ExportQuality::High,
+        ExportQuality::Compact,
+        ExportQuality::Lossless,
+    ];
+    let labels = QUALITIES.map(quality_label);
+    let quality_select = Select::new("settings-export-quality", &labels)
+        .label("导出画质")
+        .width(150.0)
+        .menu_width(170.0)
+        .placement(Placement::BottomStart)
+        .current(Some(quality_label(state.export_quality)))
+        .open(state.settings_menu_open)
+        .on_toggle(|s: &mut WorkbenchState| s.settings_menu_open = !s.settings_menu_open)
+        .on_close(|s: &mut WorkbenchState| s.settings_menu_open = false)
+        .on_choose(|s: &mut WorkbenchState, label, tx| {
+            s.settings_menu_open = false;
+            if let Some(choice) = QUALITIES.into_iter().find(|&q| quality_label(q) == label)
+                && choice != s.export_quality
+            {
+                s.export_quality = choice;
+                s.commit_setting_change(SettingField::ExportQuality, tx);
+            }
+            tx.instant();
+        })
+        .build(k, menus);
+    let description = match state.export_quality {
+        ExportQuality::Smart => "按页面选择 JPG 或 PNG，保持原分辨率，兼顾清晰度与文件大小。",
+        ExportQuality::High => "优先保留文字与网点细节，使用 JPG 95 或 PNG，文件较大。",
+        ExportQuality::Compact => "使用 JPG 85 节省空间，细小文字和网点可能略有损失。",
+        ExportQuality::Lossless => "修改过的页面保存为 PNG，逐像素保留嵌字结果，文件较大。",
+    };
     vec![
+        settings_row(k, "导出画质", description, quality_select),
         settings_row(
             k,
             "自动清理中间产物",

@@ -47,6 +47,11 @@ Ranga is a native Windows desktop workbench and CLI tool that translates Japanes
 3. Open **Ranga**. On first launch without local models, the setup screen lists missing components based on your GPU.
 4. Select **CUDA 12** or **DirectML + Vulkan**, keep or disable the optional 1.78 GB `Hy-MT3-1.8B` local translation model if you use a remote OpenAI endpoint, and select **一键下载缺失依赖**.
 5. Click **进入工作台**, drop PNG, JPEG, WebP, BMP, GIF, folder, `.zip`, or `.cbz` inputs into the window, and start the pipeline.
+6. Choose **设置 → 常规 → 导出画质** for CBZ, ZIP and folder exports. Smart (default) uses JPEG 92 for ordinary monochrome pages and 95 for color or a long edge of at least 2000 pixels. High uses 95 and Compact uses 85. Rendered pages with transparency use PNG; Smart and High also preserve monochrome PNG line art. Lossless preserves every rendered pixel. Unmodified originals are copied directly.
+
+With the project and its rendered files available, re-export without translating again:
+
+`manga-cli export project.json output.cbz [--quality smart|high|compact|lossless]`
 
 | Drop zone before import | Imported 20-page `.zip` archive |
 | :---: | :---: |

@@ -51,11 +51,12 @@ class MockOpenAiHandler(BaseHTTPRequestHandler):
 def verify_archive(path: Path, expected_pages: int) -> None:
     assert path.is_file(), f"Missing archive {path}"
     with zipfile.ZipFile(path, "r") as zf:
-        names = [n for n in zf.namelist() if n.lower().endswith(".png")]
-        assert len(names) == expected_pages, f"Expected {expected_pages} PNGs in {path}, got {names}"
+        names = [n for n in zf.namelist() if n.lower().endswith((".png", ".jpg", ".jpeg"))]
+        assert len(names) == expected_pages, f"Expected {expected_pages} pages in {path}, got {names}"
         for name in names:
             with zf.open(name) as f:
                 img = Image.open(f)
+                assert img.format == ("PNG" if name.lower().endswith(".png") else "JPEG"), name
                 assert img.width > 0 and img.height > 0, f"Invalid image {name}"
 
 
