@@ -74,8 +74,9 @@ jobs:
           }
 
           if ($shouldPublish -and -not $retag) {
-            $null = & git ls-remote --exit-code --tags origin "refs/tags/$tagName" 2>$null
-            if ($LASTEXITCODE -eq 0) {
+            $remoteTag = & git ls-remote --tags origin "refs/tags/$tagName"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to query remote tag $tagName" }
+            if ($remoteTag) {
               throw "Remote tag '$tagName' already exists. Re-run with workflow_dispatch input retag=true to move it."
             }
           }
