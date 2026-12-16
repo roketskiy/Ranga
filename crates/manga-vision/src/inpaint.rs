@@ -212,162 +212,150 @@ fn paint_solid_bubble(
 ) {
     let (img_w, img_h) = canvas.dimensions();
     let fill = Rgb([rgba[0], rgba[1], rgba[2]]);
-    let pad = 8i32;
-    let tight_pad = 2i32;
-    let region_inner_x0 = (region.bbox.x + 4.0).floor().max(0.0) as u32;
-    let region_inner_y0 = (region.bbox.y + 4.0).floor().max(0.0) as u32;
-    let region_inner_x1 = (region.bbox.right() - 4.0).ceil().clamp(0.0, img_w as f32) as u32;
-    let region_inner_y1 = (region.bbox.bottom() - 4.0).ceil().clamp(0.0, img_h as f32) as u32;
-
-    for line in &region.lines {
-        let x0 = (line.bbox.x.floor() as i32 - pad).max(0) as u32;
-        let y0 = (line.bbox.y.floor() as i32 - pad).max(0) as u32;
-        let x1 = (line.bbox.right().ceil() as i32 + pad).min(img_w as i32) as u32;
-        let y1 = (line.bbox.bottom().ceil() as i32 + pad).min(img_h as i32) as u32;
-
-        let tx0 = (line.bbox.x.floor() as i32 - tight_pad).max(0) as u32;
-        let ty0 = (line.bbox.y.floor() as i32 - tight_pad).max(0) as u32;
-        let tx1 = (line.bbox.right().ceil() as i32 + tight_pad).min(img_w as i32) as u32;
-        let ty1 = (line.bbox.bottom().ceil() as i32 + tight_pad).min(img_h as i32) as u32;
-
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let in_mask = mask.is_none_or(|m| m.contains(px, py));
-                let in_tight_region = px >= tx0
-                    && px < tx1
-                    && py >= ty0
-                    && py < ty1
-                    && px >= region_inner_x0
-                    && px < region_inner_x1
-                    && py >= region_inner_y0
-                    && py < region_inner_y1;
-                if !in_mask && !in_tight_region {
-                    continue;
-                }
-                canvas.put_pixel(px, py, fill);
-            }
-        }
+    if region.kind == BubbleKind::Speech {
+        erase_speech_ink(canvas, region, mask, fill);
+        return;
     }
 
-    // Also sweep isolated interior ink strokes (e.g. vertical dashes `――` or tiny marks) inside solid bubbles,
-    // while leaving any ink component connected to the bubble mask boundary completely untouched.
-    if region.kind == BubbleKind::Speech
-        && let Some(m) = mask
-    {
-        erase_isolated_interior_ink(canvas, m, fill);
+    // Floating captions may have a wide outline. Keep their existing cleanup area.
+    let (left, top, right, bottom) = padded_bounds(region.bbox, -4.0, img_w, img_h);
+    for line in &region.lines {
+        let (x0, y0, x1, y1) = padded_bounds(line.bbox, 8.0, img_w, img_h);
+        let (tx0, ty0, tx1, ty1) = padded_bounds(line.bbox, 2.0, img_w, img_h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let in_tight_region = (tx0.max(left)..tx1.min(right)).contains(&x)
+                    && (ty0.max(top)..ty1.min(bottom)).contains(&y);
+                if in_tight_region || mask.is_none_or(|m| m.contains(x, y)) {
+                    canvas.put_pixel(x, y, fill);
+                }
+            }
+        }
     }
 }
 
-fn erase_isolated_interior_ink(canvas: &mut RgbImage, mask: &crate::BubbleMask, fill: Rgb<u8>) {
-    let mw = mask.width as usize;
-    let mh = mask.height as usize;
-    if mw < 5 || mh < 5 {
+// Classify connected strokes before painting: even one rectangular pass can cut
+// the outline into fragments that then look like isolated punctuation.
+fn erase_speech_ink(
+    canvas: &mut RgbImage,
+    region: &BubbleRegion,
+    mask: Option<&crate::BubbleMask>,
+    fill: Rgb<u8>,
+) {
+    let (img_w, img_h) = canvas.dimensions();
+    let (x0, y0, x1, y1) = padded_bounds(region.bbox, 0.0, img_w, img_h);
+    if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let (img_w, img_h) = canvas.dimensions();
-    let fill_lum = ((u16::from(fill[0]) * 77 + u16::from(fill[1]) * 150 + u16::from(fill[2]) * 29)
-        >> 8) as i16;
-    let total = mw * mh;
-    let mut is_ink = vec![false; total];
-    let mut keep_border = vec![false; total];
-    let mut queue: Vec<usize> = Vec::new();
-
-    for ly in 0..mh {
-        let py = mask.origin_y + ly as u32;
-        if py >= img_h {
-            continue;
-        }
-        for lx in 0..mw {
-            let px = mask.origin_x + lx as u32;
-            if px >= img_w {
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Pixel {
+        Outside,
+        Paper,
+        Ink,
+        Visited,
+    }
+    let luminance = |p: Rgb<u8>| {
+        ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as u8
+    };
+    let bg = luminance(fill);
+    let mut pixels = vec![Pixel::Outside; width * height];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if mask.is_some_and(|m| !m.contains(x, y)) {
                 continue;
             }
-            let idx = ly * mw + lx;
-            if mask.data[idx] == 0 {
-                continue;
-            }
-            let p = canvas.get_pixel(px, py);
-            let lum =
-                ((u16::from(p[0]) * 77 + u16::from(p[1]) * 150 + u16::from(p[2]) * 29) >> 8) as i16;
-            if (lum - fill_lum).abs() < 45 {
-                continue;
-            }
-            is_ink[idx] = true;
-
-            let on_mask_edge = lx == 0
-                || ly == 0
-                || lx + 1 == mw
-                || ly + 1 == mh
-                || mask.data[(ly - 1) * mw + lx] == 0
-                || mask.data[(ly + 1) * mw + lx] == 0
-                || mask.data[ly * mw + (lx - 1)] == 0
-                || mask.data[ly * mw + (lx + 1)] == 0;
-            if on_mask_edge {
-                keep_border[idx] = true;
-                queue.push(idx);
-            }
+            let contrast = luminance(*canvas.get_pixel(x, y)).abs_diff(bg);
+            let index = (y - y0) as usize * width + (x - x0) as usize;
+            pixels[index] = if contrast >= 18 {
+                Pixel::Ink
+            } else {
+                Pixel::Paper
+            };
         }
     }
 
-    let mut head = 0usize;
-    while head < queue.len() {
-        let cur = queue[head];
-        head += 1;
-        let cx = cur % mw;
-        let cy = cur / mw;
-        for dy in -1i32..=1 {
-            let ny = cy as i32 + dy;
-            if ny < 0 || ny >= mh as i32 {
-                continue;
-            }
-            for dx in -1i32..=1 {
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let nx = cx as i32 + dx;
-                if nx < 0 || nx >= mw as i32 {
-                    continue;
-                }
-                let n_idx = ny as usize * mw + nx as usize;
-                if is_ink[n_idx] && !keep_border[n_idx] {
-                    keep_border[n_idx] = true;
-                    queue.push(n_idx);
-                }
-            }
+    // Use the actual stroke pixels to decide whether a line contains it. The
+    // bounding box of a curved rim can overlap a line even when no ink does.
+    let mut in_line = vec![false; pixels.len()];
+    for line in &region.lines {
+        let (left, top, right, bottom) = padded_bounds(line.bbox, 1.0, img_w, img_h);
+        let left = left.clamp(x0, x1);
+        let right = right.clamp(left, x1);
+        for y in top.max(y0)..bottom.min(y1) {
+            let row = (y - y0) as usize * width;
+            in_line[row + (left - x0) as usize..row + (right - x0) as usize].fill(true);
         }
     }
 
-    for ly in 0..mh {
-        let py = mask.origin_y + ly as u32;
-        if py >= img_h {
+    let mut stroke = Vec::new();
+    for start in 0..pixels.len() {
+        if pixels[start] != Pixel::Ink {
             continue;
         }
-        for lx in 0..mw {
-            let px = mask.origin_x + lx as u32;
-            if px >= img_w {
-                continue;
-            }
-            let idx = ly * mw + lx;
-            if !is_ink[idx] || keep_border[idx] {
-                continue;
-            }
-            for dy in -2i32..=2 {
-                let ny = ly as i32 + dy;
-                if ny < 0 || ny >= mh as i32 {
-                    continue;
-                }
-                for dx in -2i32..=2 {
-                    let nx = lx as i32 + dx;
-                    if nx < 0 || nx >= mw as i32 {
-                        continue;
+        stroke.clear();
+        stroke.push(start);
+        pixels[start] = Pixel::Visited;
+        let mut touches_edge = false;
+        let mut left = width;
+        let mut top = height;
+        let mut right = 0;
+        let mut bottom = 0;
+        let mut head = 0;
+        while head < stroke.len() {
+            let index = stroke[head];
+            head += 1;
+            let x = index % width;
+            let y = index / width;
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+            touches_edge |= x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let neighbor = ny * width + nx;
+                    match pixels[neighbor] {
+                        Pixel::Outside => touches_edge = true,
+                        Pixel::Ink => {
+                            pixels[neighbor] = Pixel::Visited;
+                            stroke.push(neighbor);
+                        }
+                        Pixel::Paper | Pixel::Visited => {}
                     }
-                    let n_idx = ny as usize * mw + nx as usize;
-                    if mask.data[n_idx] != 0 && !keep_border[n_idx] {
-                        canvas.put_pixel(
-                            mask.origin_x + nx as u32,
-                            mask.origin_y + ny as u32,
-                            fill,
-                        );
+                }
+            }
+        }
+        // A loose rectangular mask can enclose the entire rim without touching it.
+        let spans_bubble =
+            (right - left + 1) * 3 >= width * 2 && (bottom - top + 1) * 3 >= height * 2;
+        if touches_edge || spans_bubble {
+            continue;
+        }
+        let detected = stroke.iter().any(|&i| in_line[i]);
+        // Keep the sweep for missed dashes and ruby on solid backgrounds only.
+        // A textured LaMa fallback or a missing mask needs explicit text evidence.
+        if !detected
+            && (mask.is_none()
+                || matches!(region.inpaint_mode, InpaintMode::LamaInpaint)
+                || !stroke.iter().any(|&i| {
+                    let p = canvas.get_pixel(x0 + (i % width) as u32, y0 + (i / width) as u32);
+                    luminance(*p).abs_diff(bg) >= 45
+                }))
+        {
+            continue;
+        }
+        for &index in &stroke {
+            let x = index % width;
+            let y = index / width;
+            canvas.put_pixel(x0 + x as u32, y0 + y as u32, fill);
+            // Clear faint compression fringes on paper only. Neither unvisited
+            // ink nor a previously protected outline may be overwritten here.
+            for ny in y.saturating_sub(2)..=(y + 2).min(height - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(width - 1) {
+                    if pixels[ny * width + nx] == Pixel::Paper {
+                        canvas.put_pixel(x0 + nx as u32, y0 + ny as u32, fill);
                     }
                 }
             }
@@ -672,4 +660,94 @@ fn run_lama_roi(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+    use manga_core::TextLine;
+
+    #[test]
+    fn speech_fill_preserves_outline_and_art_while_removing_text() {
+        let region = BubbleRegion {
+            bbox: Rect::new(0.0, 0.0, 32.0, 32.0),
+            lines: vec![TextLine {
+                bbox: Rect::new(7.0, 7.0, 10.0, 18.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut mask = crate::BubbleMask {
+            origin_x: 0,
+            origin_y: 0,
+            width: 32,
+            height: 32,
+            data: vec![1; 1024],
+        };
+        for y in 0..12 {
+            for x in 0..12 - y {
+                mask.data[y * 32 + x] = 0;
+            }
+        }
+        for bg in [255, 0] {
+            let paper = Rgb([bg; 3]);
+            let ink = Rgb([255 - bg; 3]);
+            for segmentation in [Some(&mask), None] {
+                let mut page = RgbImage::from_pixel(32, 32, paper);
+                for y in 0..32 {
+                    page.put_pixel(13_u32.saturating_sub(y).max(2), y, ink);
+                }
+                page.put_pixel(5, 5, ink); // Artwork outside the diagonal edge.
+                let expected = page.clone();
+                for y in 9..25 {
+                    page.put_pixel(8, y, ink);
+                }
+                paint_solid_bubble(&mut page, &region, segmentation, [bg; 4]);
+                assert_eq!(page.get_pixel(5, 5), &ink, "outside art");
+                assert_eq!(page.get_pixel(6, 7), &ink, "diagonal outline");
+                assert_eq!(page, expected, "only the text should change");
+            }
+        }
+    }
+
+    #[test]
+    fn rectangular_mask_preserves_closed_outline_and_cleans_faint_edges() {
+        let region = BubbleRegion {
+            bbox: Rect::new(4.0, 2.0, 40.0, 40.0),
+            lines: vec![TextLine {
+                bbox: Rect::new(15.0, 8.0, 10.0, 26.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mask = crate::BubbleMask {
+            origin_x: 4,
+            origin_y: 2,
+            width: 40,
+            height: 40,
+            data: vec![1; 1600],
+        };
+        let paper = Rgb([250; 3]);
+        let ink = Rgb([10; 3]);
+        let mut page = RgbImage::from_pixel(48, 44, paper);
+        for x in 8..=39 {
+            page.put_pixel(x, 6, ink);
+            page.put_pixel(x, 37, ink);
+        }
+        for y in 6..=37 {
+            page.put_pixel(8, y, ink);
+            page.put_pixel(39, y, ink);
+        }
+        page.put_pixel(17, 7, Rgb([222; 3])); // Anti-aliased rim.
+        page.put_pixel(13, 15, Rgb([246; 3])); // Original paper texture.
+        let expected = page.clone();
+        page.put_pixel(17, 9, ink);
+        page.put_pixel(17, 10, Rgb([228; 3]));
+        page.put_pixel(21, 12, Rgb([220; 3])); // Faint punctuation.
+        for y in 18..25 {
+            page.put_pixel(30, y, ink); // Missed vertical dash.
+        }
+        paint_solid_bubble(&mut page, &region, Some(&mask), [250; 4]);
+        assert_eq!(page, expected, "preserve loose-mask outline and paper");
+    }
 }
