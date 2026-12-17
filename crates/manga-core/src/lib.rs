@@ -37,6 +37,7 @@ pub use model::is_non_dialogue_text;
 pub use model::resolve_default_models_dir;
 pub use model::resolve_path_from_root;
 pub use model::resolve_project_root;
+pub use model::strip_urls;
 pub use settings::AccelerationChoice;
 pub use settings::AppSettings;
 pub use settings::EngineChoice;

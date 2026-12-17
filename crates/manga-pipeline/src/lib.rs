@@ -477,7 +477,13 @@ where
 
         // Pass 2: Translation + Typesetting (background PNG disk writes overlap with Pass 2 LLM work).
         let _llama_guard = start_local_server_if_needed(&config)?;
-        let mut prev_context = String::new();
+        let mut memory = manga_translate::build_book_translation_memory(
+            &project.pages,
+            &config.backend,
+            &config.glossary,
+            &config.target_language,
+            config.proxy_url.as_deref(),
+        );
 
         for (idx, (page, cached_rgb)) in project.pages.iter_mut().zip(inpainted_cache).enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -485,21 +491,13 @@ where
             }
 
             let started = Instant::now();
-            let summary = manga_translate::translate_page(
+            let _summary = manga_translate::translate_page_with_memory(
                 page,
                 &config.backend,
-                &config.glossary,
-                if prev_context.is_empty() {
-                    None
-                } else {
-                    Some(prev_context.as_str())
-                },
+                &mut memory,
                 &config.target_language,
                 config.proxy_url.as_deref(),
             )?;
-            if !summary.is_empty() {
-                prev_context = truncate_context(&summary, 600);
-            }
             page.stage = PageStage::Translated;
             on_progress(ProgressEvent {
                 page_index: idx,
@@ -660,8 +658,4 @@ fn emit_with_preview<F>(
         preview_rgba: Some((w, h, rgba.into_raw())),
         stage_elapsed: elapsed,
     });
-}
-
-fn truncate_context(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
 }

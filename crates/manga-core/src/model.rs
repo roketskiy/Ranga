@@ -311,36 +311,228 @@ impl BubbleRegion {
     }
 }
 
-/// Classifies OCR text that has no semantic dialogue to translate (hearts, punctuation, or empty marks).
-/// Kana interjections are ordinary dialogue and stay translatable.
+/// Classifies OCR text that has no semantic dialogue to translate:
+/// empty marks, hearts/punctuation, pure numbers/timestamps, and standalone URLs.
+/// Kana interjections and text containing kanji stay translatable.
 #[must_use]
 pub fn is_non_dialogue_text(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.chars().any(is_kanji_char) {
+
+    let without_urls = strip_urls(trimmed);
+    let stripped_any_url = without_urls.len() < trimmed.len();
+    let effective = without_urls.trim();
+    if effective.is_empty() {
+        return true;
+    }
+    if effective.chars().any(is_kanji_char) {
         return false;
     }
 
     let mut has_kana = false;
     let mut latin_count = 0usize;
-    let mut digit_count = 0usize;
 
-    for ch in trimmed.chars() {
+    for ch in effective.chars() {
         if ('\u{3041}'..='\u{3096}').contains(&ch) || ('\u{30A1}'..='\u{30F6}').contains(&ch) {
             has_kana = true;
         } else if ch.is_ascii_alphabetic() {
             latin_count += 1;
-        } else if ch.is_ascii_digit() {
-            digit_count += 1;
         }
     }
 
     if has_kana {
         return false;
     }
-    latin_count <= 1 && digit_count == 0
+    if stripped_any_url && is_url_label_only(effective) {
+        return true;
+    }
+    latin_count <= 1
+}
+
+/// Strips HTTP(S)/OCR-truncated scheme URLs, `www.` addresses, and bare web domain URLs from `text`.
+#[must_use]
+pub fn strip_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while i < text.len() {
+        let rest = &text[i..];
+        let prev_is_ascii_alnum = prev_char.is_some_and(|c| c.is_ascii_alphanumeric());
+
+        if !prev_is_ascii_alnum && let Some(skip_len) = match_url_prefix(rest, prev_char) {
+            i += skip_len;
+            prev_char = Some(' ');
+            continue;
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        prev_char = Some(ch);
+        i += ch.len_utf8();
+    }
+
+    collapse_ascii_spaces(&out)
+}
+
+fn match_url_prefix(rest: &str, prev_char: Option<char>) -> Option<usize> {
+    if let Some(len) = match_scheme_url(rest) {
+        return Some(len);
+    }
+    if let Some(len) = match_www_url(rest) {
+        return Some(len);
+    }
+    if !matches!(prev_char, Some('.' | '@' | '/' | ':'))
+        && let Some(len) = match_bare_domain_url(rest)
+    {
+        return Some(len);
+    }
+    None
+}
+
+fn match_scheme_url(rest: &str) -> Option<usize> {
+    const ALLOWED_SCHEMES: &[&str] = &[
+        "http", "https", "ftp", "h", "hs", "ht", "htt", "ttp", "ttps",
+    ];
+
+    let bytes = rest.as_bytes();
+    let mut scheme_end = 0usize;
+    while scheme_end < bytes.len() && scheme_end < 6 && bytes[scheme_end].is_ascii_alphabetic() {
+        scheme_end += 1;
+    }
+    if scheme_end == 0 || !rest[scheme_end..].starts_with("://") {
+        return None;
+    }
+    let scheme_lower = rest[..scheme_end].to_ascii_lowercase();
+    if !ALLOWED_SCHEMES.contains(&scheme_lower.as_str()) {
+        return None;
+    }
+    let body_start = scheme_end + 3;
+    let body_len = scan_url_body_len(&rest[body_start..]);
+    if body_len == 0 {
+        return None;
+    }
+    Some(body_start + body_len)
+}
+
+fn match_www_url(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 6 || !bytes[..4].eq_ignore_ascii_case(b"www.") {
+        return None;
+    }
+    if !bytes[4].is_ascii_alphanumeric() {
+        return None;
+    }
+    let total_len = scan_url_body_len(rest);
+    if total_len < 6 {
+        return None;
+    }
+    Some(total_len)
+}
+
+fn match_bare_domain_url(rest: &str) -> Option<usize> {
+    const COMMON_TLDS: &[&str] = &[
+        "com", "jp", "net", "org", "io", "tv", "me", "cc", "gg", "ly", "to", "app", "dev", "xyz",
+        "info", "site", "online", "shop", "store", "cn", "tw", "hk", "kr",
+    ];
+    const COMPOUND_TLDS: &[&str] = &["co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp"];
+
+    if !rest
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    let total_len = scan_url_body_len(rest);
+    if total_len < 4 {
+        return None;
+    }
+    let token = &rest[..total_len];
+    let host_end = token.find(['/', '?', '#']).unwrap_or(token.len());
+    let has_path = host_end < token.len();
+    let host = &token[..host_end];
+    if !host.contains('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2
+        || labels
+            .iter()
+            .any(|l| l.is_empty() || l.starts_with('-') || l.ends_with('-'))
+    {
+        return None;
+    }
+
+    let lower_host = host.to_ascii_lowercase();
+    let tld_matches = COMPOUND_TLDS.iter().any(|suffix| {
+        lower_host.ends_with(suffix)
+            && lower_host.len() > suffix.len() + 1
+            && lower_host.as_bytes()[lower_host.len() - suffix.len() - 1] == b'.'
+    }) || labels
+        .last()
+        .is_some_and(|tld| COMMON_TLDS.contains(&tld.to_ascii_lowercase().as_str()));
+    if !tld_matches {
+        return None;
+    }
+
+    let name_label = labels[0];
+    let has_alpha = name_label.bytes().any(|b| b.is_ascii_alphabetic());
+    if !has_alpha || (name_label.len() < 2 && !has_path) {
+        return None;
+    }
+    Some(total_len)
+}
+
+fn scan_url_body_len(slice: &str) -> usize {
+    let mut end = 0usize;
+    for (idx, ch) in slice.char_indices() {
+        if is_url_body_char(ch) {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let trimmed = slice[..end].trim_end_matches(['.', ',', '!', '?', ';', ':', ')']);
+    trimmed.len()
+}
+
+fn is_url_body_char(ch: char) -> bool {
+    ch.is_ascii_graphic() && !matches!(ch, '<' | '>' | '"' | '\'' | '(' | '[' | ']' | '{' | '}')
+}
+
+fn is_url_label_only(text: &str) -> bool {
+    let cleaned = text.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    matches!(
+        cleaned.to_ascii_lowercase().as_str(),
+        "" | "url" | "hp" | "web" | "site" | "qr"
+    )
+}
+
+fn collapse_ascii_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn is_kanji_char(ch: char) -> bool {
@@ -443,17 +635,31 @@ pub enum TranslationBackend {
 /// Default filename for the optional local translation GGUF model under `models_dir`.
 pub const DEFAULT_TRANSLATION_MODEL_FILENAME: &str = "Hy-MT3-1.8B-Q8_0.gguf";
 
-impl Default for TranslationBackend {
-    fn default() -> Self {
+/// Recommended deterministic sampling defaults for local `Hy-MT3-1.8B`.
+pub const DEFAULT_LOCAL_TEMPERATURE: f32 = 0.1;
+pub const DEFAULT_LOCAL_TOP_P: f32 = 0.8;
+pub const DEFAULT_LOCAL_TOP_K: u32 = 20;
+pub const DEFAULT_LOCAL_REPEAT_PENALTY: f32 = 1.05;
+
+impl TranslationBackend {
+    /// Builds a local `Hy-MT3-1.8B` backend configuration with recommended sampling defaults.
+    #[must_use]
+    pub fn local_hymt3(model_path: PathBuf) -> Self {
         Self::LocalHyMt3 {
             server_url: "http://127.0.0.1:8089/v1".to_string(),
-            model_path: resolve_default_models_dir().join(DEFAULT_TRANSLATION_MODEL_FILENAME),
+            model_path,
             llama_server_path: None,
-            temperature: 0.7,
-            top_p: 0.6,
-            top_k: 20,
-            repetition_penalty: 1.05,
+            temperature: DEFAULT_LOCAL_TEMPERATURE,
+            top_p: DEFAULT_LOCAL_TOP_P,
+            top_k: DEFAULT_LOCAL_TOP_K,
+            repetition_penalty: DEFAULT_LOCAL_REPEAT_PENALTY,
         }
+    }
+}
+
+impl Default for TranslationBackend {
+    fn default() -> Self {
+        Self::local_hymt3(resolve_default_models_dir().join(DEFAULT_TRANSLATION_MODEL_FILENAME))
     }
 }
 

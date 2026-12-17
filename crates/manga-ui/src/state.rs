@@ -453,15 +453,9 @@ impl WorkbenchState {
             loaded_settings.remote_api_key.clone()
         };
         config.backend = match engine_kind {
-            EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
-                server_url: "http://127.0.0.1:8089/v1".to_string(),
-                model_path: manga_core::resolve_path_from_root(Path::new(local_model.trim())),
-                llama_server_path: None,
-                temperature: 0.7,
-                top_p: 0.6,
-                top_k: 20,
-                repetition_penalty: 1.05,
-            },
+            EngineKind::LocalHyMt3 => TranslationBackend::local_hymt3(
+                manga_core::resolve_path_from_root(Path::new(local_model.trim())),
+            ),
             EngineKind::RemoteOpenAi => TranslationBackend::RemoteOpenAi {
                 base_url: loaded_settings.remote_base_url.trim().to_string(),
                 api_key: remote_api_key_str.trim().to_string(),
@@ -1820,17 +1814,9 @@ impl WorkbenchState {
             self.font_scale_invalid = false;
         }
         self.project.config.backend = match self.engine_kind {
-            EngineKind::LocalHyMt3 => TranslationBackend::LocalHyMt3 {
-                server_url: "http://127.0.0.1:8089/v1".to_string(),
-                model_path: manga_core::resolve_path_from_root(Path::new(
-                    self.local_model_path.text.trim(),
-                )),
-                llama_server_path: None,
-                temperature: 0.7,
-                top_p: 0.6,
-                top_k: 20,
-                repetition_penalty: 1.05,
-            },
+            EngineKind::LocalHyMt3 => TranslationBackend::local_hymt3(
+                manga_core::resolve_path_from_root(Path::new(self.local_model_path.text.trim())),
+            ),
             EngineKind::RemoteOpenAi => TranslationBackend::RemoteOpenAi {
                 base_url: self.remote_base_url.text.trim().to_string(),
                 api_key: self.remote_api_key.text.trim().to_string(),

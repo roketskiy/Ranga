@@ -31,7 +31,7 @@ struct ChatRequest<'a> {
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "repeat_penalty", skip_serializing_if = "Option::is_none")]
     repetition_penalty: Option<f32>,
 }
 
