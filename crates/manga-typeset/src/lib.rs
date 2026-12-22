@@ -23,7 +23,7 @@ use swash::scale::image::Content;
 use swash::scale::image::Image;
 use thiserror::Error;
 
-const DEFAULT_MANGA_FONT: &[u8] = include_bytes!("../assets/LXGWMarkerGothic-Regular.ttf");
+const DEFAULT_MANGA_FONT: &[u8] = include_bytes!("../assets/NotoSansSC-Bold.otf");
 
 /// Errors produced during font loading or page compositing.
 #[derive(Debug, Error)]
@@ -49,7 +49,7 @@ pub struct TypesetFont {
 }
 
 impl TypesetFont {
-    /// Loads a CJK font from `explicit_path` or uses the bundled LXGW Marker Gothic manga font.
+    /// Loads a CJK font from `explicit_path` or uses the bundled Noto Sans SC font.
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, TypesetError> {
         if let Some(path) = explicit_path {
             let bytes = std::fs::read(path).map_err(|source| TypesetError::Io {
@@ -76,7 +76,7 @@ impl TypesetFont {
         }
 
         Err(TypesetError::FontNotFound(
-            "Bundled LXGW Marker Gothic font is invalid; specify font_path".to_string(),
+            "Bundled Noto Sans SC font is invalid; specify font_path".to_string(),
         ))
     }
 
